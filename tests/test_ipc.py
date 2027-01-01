@@ -1,3 +1,5 @@
+import copy
+import math
 import xml.etree.ElementTree as ET
 
 import numpy as np
@@ -9,7 +11,12 @@ import trimesh
 import genesis as gs
 from genesis.engine.couplers import LegacyCoupler
 from gs_ipc import (
+    Adhesion,
+    ContactElement,
+    ContactRow,
+    ContactTabular,
     IPCCloth,
+    IPCRigid,
     IPCCoupler,
     IPCCouplerOptions,
 )
@@ -40,6 +47,22 @@ def _export_cloth_grid(asset_tmp_path, name: str, n_side: int, span: float):
 @pytest.fixture(scope="session")
 def cloth_grid_mesh(asset_tmp_path):
     return _export_cloth_grid(asset_tmp_path, "ipc_cloth_grid", n_side=9, span=0.4)
+
+
+@pytest.fixture(scope="session")
+def cloth_strip_mesh(asset_tmp_path):
+    xs = np.linspace(-0.05, 0.05, 11)
+    ys = np.linspace(-0.01, 0.01, 3)
+    verts = np.array([[x, y, 0.0] for y in ys for x in xs])
+    faces = []
+    for j in range(len(ys) - 1):
+        for i in range(len(xs) - 1):
+            v00 = j * len(xs) + i
+            faces.append([v00, v00 + 1, v00 + len(xs) + 1])
+            faces.append([v00, v00 + len(xs) + 1, v00 + len(xs)])
+    path = asset_tmp_path / "ipc_cloth_strip.obj"
+    trimesh.Trimesh(vertices=verts, faces=np.array(faces)).export(str(path))
+    return str(path)
 
 
 @pytest.fixture(scope="session")
@@ -452,6 +475,312 @@ def test_articulated_gripper_cloth_interaction(show_viewer, cloth_grid_mesh, par
     assert (cloth_pos_0[:, band_idx, 0] > left_face_x_env0[:, None] - 5e-3).all()
     assert (cloth_pos_1[:, band_idx, 0] < right_face_x_env1[:, None] + 5e-3).all()
     assert len(scene.sim.coupler.find_intersections()) == 0
+
+
+def test_contact_tabular_resolution(tmp_path):
+    tabular = ContactTabular()
+    tape, table, wall = (tabular.create(name) for name in ("tape", "table", "wall"))
+    adhesion_default = Adhesion(
+        Cn=1.0,
+    )
+    adhesion_tape = Adhesion(
+        Cn=0.675,
+        Ct=0.5,
+        W=1.0,
+        eta=100.0,
+        bonding_rate=1.0,
+        sticky=(0, 0, 1, 1),
+    )
+    tabular.default_model(friction_rate=0.2, resistance=1e5, adhesion=adhesion_default)
+    tabular.insert(table, tape, friction_rate=0.5, resistance=1e7, adhesion=adhesion_tape)
+    tabular.insert(tape, wall, friction_rate=0.3, resistance=1e6)
+    tabular.insert(table, wall, friction_rate=0.4, resistance=1e6, adhesion=None)
+
+    # The sticky cases follow the order of the pair asked for, whichever order the row was inserted in
+    assert tabular.at(table, tape) == (0.5, 1e7, adhesion_tape)
+    assert tabular.at(tape, table).adhesion.sticky == (0, 1, 0, 1)
+    assert tabular.at(wall, tape) == (0.3, 1e6, adhesion_default)
+    assert tabular.at(table, wall).adhesion is None
+    assert tabular.at(wall, wall) == (0.2, 1e5, adhesion_default)
+    assert tabular.has_adhesion
+    # The copies of a tabular resolve as the tabular, inherited adhesions included, and take its handles
+    for tabular_copy in (copy.deepcopy(tabular), tabular.model_copy(deep=True)):
+        assert tabular_copy.at(wall, tape) == tabular.at(wall, tape)
+    # A scene holds the tabular as it was given, whatever later changes its caller makes to it, and a scene exported
+    # and loaded back holds the same
+    tabular_given = copy.deepcopy(tabular)
+    scene = gs.Scene(coupler_options=IPCCouplerOptions(contact_tabular=tabular))
+    # A row inheriting the adhesion of the default row follows its later changes
+    tabular.default_model(friction_rate=0.2, resistance=1e5)
+    assert tabular.at(tape, wall).adhesion is None
+    assert tabular.at(tape, table).adhesion is not None
+    scene.export(tmp_path / "tabular.gscene")
+    assert gs.Scene.load(tmp_path / "tabular.gscene").options.coupler.contact_tabular == tabular_given
+
+    with pytest.raises(gs.GenesisException, match="second and third"):
+        tabular.insert(tape, tape, friction_rate=0.1, resistance=1e5, adhesion=Adhesion(Cn=1.0, sticky=(1, 1, 0, 1)))
+    with pytest.raises(gs.GenesisException, match="default row must stick"):
+        tabular.default_model(friction_rate=0.1, resistance=1e5, adhesion=Adhesion(Cn=1.0, sticky=(0, 0, 1, 1)))
+    with pytest.raises(gs.GenesisException, match="default_model"):
+        tabular.insert(tabular.default_element, tabular.default_element, friction_rate=0.1, resistance=1e5)
+    with pytest.raises(gs.GenesisException, match="another tabular"):
+        tabular.insert(tape, ContactTabular().create("other"), friction_rate=0.1, resistance=1e5)
+    with pytest.raises(gs.GenesisException, match="another tabular"):
+        tabular.at(tape, ContactElement(id=4, name="tape"))
+    for friction_rate, resistance in ((-0.1, 1e5), (math.inf, 1e5), (0.1, 0.0), (0.1, math.inf)):
+        with pytest.raises(gs.GenesisException, match="friction_rate" if resistance == 1e5 else "resistance"):
+            tabular.insert(tape, table, friction_rate=friction_rate, resistance=resistance)
+    with pytest.raises(gs.GenesisException, match="default row"):
+        ContactTabular(rows=())
+    # Assigning the elements or the rows checks them as a whole, and a refused value leaves the tabular as it was
+    rows_given = tabular.rows
+    row_self_mixed = ContactRow(
+        a_id=tape.id,
+        b_id=tape.id,
+        friction_rate=0.1,
+        resistance=1e5,
+        adhesion=Adhesion(Cn=1.0, sticky=(1, 1, 0, 1)),
+    )
+    with pytest.raises(gs.GenesisException, match="second and third"):
+        tabular.rows = (*rows_given, row_self_mixed)
+    with pytest.raises(gs.GenesisException, match="default row"):
+        tabular.rows = tuple(row for row in rows_given if row.b_id > 0)
+    with pytest.raises(gs.GenesisException, match="name"):
+        tabular.create(4)
+    assert tabular.rows == rows_given
+    assert tabular.elements_name == ("default", "tape", "table", "wall")
+    with pytest.raises(gs.GenesisException, match="sticky"):
+        Adhesion(Cn=1.0, sticky=(0, 2, 1, 1))
+    with pytest.raises(gs.GenesisException, match="rest_gap_ratio"):
+        Adhesion(Cn=1.0, rest_gap_ratio=1.0)
+    with pytest.raises(gs.GenesisException, match="Cn"):
+        Adhesion(Cn=0.0)
+
+
+def test_contact_tabular_vs_materials_consistency(show_viewer, cloth_grid_mesh, tol):
+    N_STEPS = 20
+
+    mesh_path, _, _ = cloth_grid_mesh
+    tabular = ContactTabular()
+    cloth_element, box_element, plane_element = (tabular.create(name) for name in ("cloth", "box", "plane"))
+    tabular.insert(cloth_element, cloth_element, friction_rate=0.3, resistance=2e4)
+    tabular.insert(cloth_element, box_element, friction_rate=0.5 * (0.3 + 0.6), resistance=2e4)
+    tabular.insert(cloth_element, plane_element, friction_rate=0.3, resistance=2e4)
+
+    clouds = []
+    for contact_tabular, plane_material, box_material, cloth_material in (
+        (
+            None,
+            gs.materials.Rigid(),
+            gs.materials.Rigid(coup_friction=0.6),
+            IPCCloth(friction_mu=0.3, contact_resistance=2e4),
+        ),
+        (
+            tabular,
+            IPCRigid(contact_element=plane_element),
+            IPCRigid(contact_element=box_element),
+            IPCCloth(contact_element=cloth_element),
+        ),
+    ):
+        scene = gs.Scene(
+            coupler_options=IPCCouplerOptions(
+                contact_tabular=contact_tabular,
+            ),
+            viewer_options=gs.options.ViewerOptions(
+                camera_pos=(0.0, -0.8, 0.4),
+                camera_lookat=(0.0, 0.0, 0.05),
+            ),
+            show_viewer=show_viewer,
+        )
+        scene.add_entity(
+            morph=gs.morphs.Plane(),
+            material=plane_material,
+        )
+        scene.add_entity(
+            morph=gs.morphs.Box(
+                pos=(0.1, 0.0, 0.03),
+                size=(0.1, 0.1, 0.06),
+                fixed=True,
+            ),
+            material=box_material,
+        )
+        cloth = scene.add_entity(
+            morph=gs.morphs.Mesh(
+                pos=(0.0, 0.0, 0.065),
+                file=mesh_path,
+            ),
+            material=cloth_material,
+        )
+        scene.build(n_envs=2)
+        for _ in range(N_STEPS):
+            scene.step()
+        clouds.append(cloth.get_verts_pos())
+    assert_allclose(clouds[0], clouds[1], tol=tol)
+
+
+def test_adhesion_hang_and_fall(show_viewer, cloth_strip_mesh):
+    N_STEPS = 30
+    BOX_BOTTOM = 0.3
+    CONTACT_THICKNESS = 1e-3
+    D_HAT = 1e-3
+
+    tabular = ContactTabular()
+    strip_sticky, strip_plain, ceiling = (tabular.create(name) for name in ("strip_sticky", "strip_plain", "ceiling"))
+    tabular.insert(
+        strip_sticky,
+        ceiling,
+        friction_rate=0.1,
+        resistance=1e4,
+        adhesion=Adhesion(
+            Cn=0.5,
+            Ct=0.5,
+            W=1.0,
+            eta=100.0,
+            bonding_rate=1.0,
+            beta0=1.0,
+        ),
+    )
+    scene = gs.Scene(
+        sim_options=gs.options.SimOptions(
+            gravity=(0.0, 0.0, -9.81),
+        ),
+        coupler_options=IPCCouplerOptions(
+            d_hat=D_HAT,
+            contact_tabular=tabular,
+        ),
+        viewer_options=gs.options.ViewerOptions(
+            camera_pos=(0.15, -0.8, 0.3),
+            camera_lookat=(0.15, 0.0, 0.15),
+        ),
+        show_viewer=show_viewer,
+    )
+    scene.add_entity(
+        morph=gs.morphs.Plane(),
+    )
+    strips = []
+    for x, element in ((0.0, strip_sticky), (0.3, strip_plain)):
+        scene.add_entity(
+            morph=gs.morphs.Box(
+                pos=(x, 0.0, BOX_BOTTOM + 0.025),
+                size=(0.14, 0.04, 0.05),
+                fixed=True,
+            ),
+            material=IPCRigid(
+                contact_element=ceiling,
+            ),
+        )
+        strips.append(
+            scene.add_entity(
+                morph=gs.morphs.Mesh(
+                    pos=(x, 0.0, BOX_BOTTOM - CONTACT_THICKNESS - 0.5 * D_HAT),
+                    file=cloth_strip_mesh,
+                ),
+                material=IPCCloth(
+                    thickness=CONTACT_THICKNESS,
+                    contact_element=element,
+                ),
+            )
+        )
+    scene.build(n_envs=2)
+    for _ in range(N_STEPS):
+        scene.step()
+
+    # The adhesive strip hangs within the contact distance of the box, while the other one falls to the ground
+    gaps = BOX_BOTTOM - strips[0].get_verts_pos()[..., 2]
+    assert ((gaps > CONTACT_THICKNESS) & (gaps < CONTACT_THICKNESS + D_HAT)).all()
+    assert (strips[1].get_verts_pos()[..., 2] < CONTACT_THICKNESS + D_HAT).all()
+
+
+def test_adhesion_single_sided_incline(show_viewer, cloth_strip_mesh):
+    N_STEPS = 20
+    DT = 1e-2
+    SLOPE = math.radians(30.0)
+    GRAVITY = 9.81
+    BOX_HALF_HEIGHT = 0.025
+    GAP = 1.5e-3
+
+    # The incline descends toward +x, its top face of normal (sin, 0, cos)
+    center = np.array([0.0, 0.0, 0.2])
+    normal = np.array([math.sin(SLOPE), 0.0, math.cos(SLOPE)])
+    downhill = np.array([math.cos(SLOPE), 0.0, -math.sin(SLOPE)])
+    downhill_t = torch.tensor(downhill, device=gs.device)
+    duration = N_STEPS * DT
+
+    # One strip sticks by the face it presses against the incline, the other one by its other face: the strips face up,
+    # away from the incline, so that the face they press is their negative one
+    sticky_down, sticky_up = (0, 0, 1, 1), (1, 1, 0, 0)
+    tabular = ContactTabular()
+    strip_down, strip_up, incline = (tabular.create(name) for name in ("strip_down", "strip_up", "incline"))
+    for element, sticky in ((strip_down, sticky_down), (strip_up, sticky_up)):
+        tabular.insert(
+            element,
+            incline,
+            friction_rate=0.0,
+            resistance=1e4,
+            adhesion=Adhesion(
+                Cn=0.5,
+                Ct=0.5,
+                W=1.0,
+                eta=100.0,
+                bonding_rate=1.0,
+                beta0=1.0,
+                sticky=sticky,
+            ),
+        )
+    scene = gs.Scene(
+        sim_options=gs.options.SimOptions(
+            dt=DT,
+            gravity=(0.0, 0.0, -GRAVITY),
+        ),
+        coupler_options=IPCCouplerOptions(
+            contact_tabular=tabular,
+        ),
+        viewer_options=gs.options.ViewerOptions(
+            camera_pos=(0.0, -0.8, 0.5),
+            camera_lookat=(0.0, 0.0, 0.2),
+        ),
+        show_viewer=show_viewer,
+    )
+    scene.add_entity(
+        morph=gs.morphs.Plane(),
+    )
+    scene.add_entity(
+        morph=gs.morphs.Box(
+            pos=center,
+            euler=(0.0, math.degrees(SLOPE), 0.0),
+            size=(0.4, 0.2, 2.0 * BOX_HALF_HEIGHT),
+            fixed=True,
+        ),
+        material=IPCRigid(
+            contact_element=incline,
+        ),
+    )
+    strips = [
+        scene.add_entity(
+            morph=gs.morphs.Mesh(
+                pos=center + (BOX_HALF_HEIGHT + GAP) * normal - 0.1 * downhill + (0.0, y, 0.0),
+                euler=(0.0, math.degrees(SLOPE), 0.0),
+                file=cloth_strip_mesh,
+            ),
+            material=IPCCloth(
+                contact_element=element,
+            ),
+        )
+        for y, element in ((-0.05, strip_down), (0.05, strip_up))
+    ]
+    scene.build(n_envs=2)
+    pos_0 = [strip.get_verts_pos() for strip in strips]
+    for _ in range(N_STEPS):
+        scene.step()
+
+    # A strip sticking by the face it presses holds still, another one slides down as on a frictionless incline
+    for strip, pos, sticky in zip(strips, pos_0, (sticky_down, sticky_up)):
+        slide = ((strip.get_verts_pos() - pos) @ downhill_t).mean(dim=-1)
+        slide_free = 0.5 * GRAVITY * math.sin(SLOPE) * duration**2
+        if sticky[2] == 1:
+            assert (slide.abs() < 5e-6).all()
+        else:
+            assert ((slide - slide_free).abs() < 0.1 * slide_free).all()
 
 
 def test_plugin_registration_and_rigid_options_validation(cloth_grid_mesh):

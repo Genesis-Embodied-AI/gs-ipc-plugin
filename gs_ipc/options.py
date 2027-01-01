@@ -1,11 +1,18 @@
 """Options configuring the Incremental Potential Contact (IPC) coupler."""
 
-from pydantic import StrictBool
+from pydantic import StrictBool, field_validator
 
 import genesis as gs
 from genesis.typing import PositiveFloat, PositiveInt
 
+from .contact import Adhesion, ContactElement, ContactPair, ContactRow, ContactTabular
+
 __all__ = [
+    "Adhesion",
+    "ContactElement",
+    "ContactPair",
+    "ContactRow",
+    "ContactTabular",
     "IPCCouplerOptions",
 ]
 
@@ -41,6 +48,14 @@ class IPCCouplerOptions(gs.options.BaseCouplerOptions):
         Whether to check initial surfaces for edge-triangle intersections at build time. Disabling it skips build-time
         checking at the cost of accepting intersecting inputs. Pre-step external position changes are always checked.
         Defaults to True.
+    contact_tabular : ContactTabular | None, optional
+        The friction, contact stiffness and adhesion of every pair of contact elements, the entities binding to elements
+        through the ``contact_element`` of their materials. It is then the only source of these parameters, the friction
+        and contact resistance of the materials being ignored, and it alone enables adhesion. The options hold a copy of
+        the tabular taken when they are created, which later changes to the given tabular leave as it was, so that one
+        tabular can serve as the template of several scenes. Its elements remain valid on the copy. If None, each entity
+        takes an element of its own, whose pairs combine the friction and contact resistance of the two materials,
+        without adhesion. Defaults to None.
     """
 
     d_hat: PositiveFloat = 1e-3
@@ -51,3 +66,10 @@ class IPCCouplerOptions(gs.options.BaseCouplerOptions):
     pcg_max_iterations: PositiveInt = 500
     enable_self_collision: StrictBool = True
     intersection_check: StrictBool = True
+    contact_tabular: ContactTabular | None = None
+
+    @field_validator("contact_tabular", mode="after")
+    @classmethod
+    def _snapshot_contact_tabular(cls, value: ContactTabular | None) -> ContactTabular | None:
+        # The scene exports, digests and builds the tabular these options hold, never the one the caller keeps editing
+        return None if value is None else value.model_copy(deep=True)

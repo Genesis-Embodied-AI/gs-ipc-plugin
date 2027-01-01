@@ -3,7 +3,7 @@
 import math
 from collections.abc import Iterator
 from dataclasses import dataclass
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 import numpy as np
 
@@ -11,6 +11,7 @@ import quadrants as qd
 
 import genesis as gs
 import genesis.utils.geom as gu
+from gs_ipc.ipc.adhesion import func_vertex_normal
 from gs_ipc.ipc.barrier import func_barrier_normal_force
 from gs_ipc.ipc.broad_phase import (
     BroadPhaseDynamic,
@@ -63,10 +64,14 @@ from genesis.utils.data import (
 from gs_ipc.utils import HandlerGroup
 from genesis.utils.misc import qd_destroy_data, qd_isfinite, qd_to_numpy
 
+if TYPE_CHECKING:
+    from .contact_model import IPCContactModel
+
 # Sizes of the shared contact surface, fixed halfplanes, and candidate pairs
 CONTACT_VERTICES = Size("contact_vertices")
 CONTACT_EDGES = Size("contact_edges")
 CONTACT_TRIANGLES = Size("contact_triangles")
+CONTACT_ELEMENTS = Size("contact_elements")
 HALFPLANE_VERTICES = Size("halfplane_vertices")
 HALFPLANES = Size("halfplanes")
 PT_PAIRS = Size("pt_pairs")
@@ -74,6 +79,8 @@ EE_PAIRS = Size("ee_pairs")
 PARTITIONS = Size("partitions")
 
 HALFPLANES_LABEL = "halfplanes"
+ADHESION_LABEL = "adhesion"
+STICKY_NORMALS_LABEL = "sticky_normals"
 
 # Internal defaults hidden from IPCCouplerOptions
 INIT_PAIR_CAPACITY_PER_ENV = 1024
@@ -86,8 +93,7 @@ class SurfacePrimitives(NamedTuple):
     vertices_thickness: np.ndarray
     vertices_d_hat: np.ndarray
     vertices_area_weight: np.ndarray
-    vertices_resistance: np.ndarray
-    vertices_friction_mu: np.ndarray
+    vertices_element_idx: np.ndarray
     vertices_body_idx: np.ndarray
     vertices_tag: np.ndarray
     edges_verts_idx: np.ndarray
@@ -95,6 +101,7 @@ class SurfacePrimitives(NamedTuple):
     edges_rest_length_sq: np.ndarray
     triangles_verts_idx: np.ndarray
     triangles_area_weight: np.ndarray
+    triangles_is_shell: np.ndarray
 
 
 def surface_area_weights(pos: np.ndarray, tris: np.ndarray):
@@ -116,6 +123,8 @@ class ContactConfig(Config):
 
     has_halfplanes: bool
     has_screw_paths: bool
+    has_adhesion: bool
+    has_sticky_normals: bool
 
 
 class VerticesInfo(Data, kind=DataKind.CONSTANT, shape=(CONTACT_VERTICES,)):
@@ -124,8 +133,7 @@ class VerticesInfo(Data, kind=DataKind.CONSTANT, shape=(CONTACT_VERTICES,)):
     thickness: qd.Tensor = field(float)
     d_hat: qd.Tensor = field(float)
     area_weight: qd.Tensor = field(float)
-    resistance: qd.Tensor = field(float)
-    friction_mu: qd.Tensor = field(float)
+    element_idx: qd.Tensor = field(int)
     body_idx: qd.Tensor = field(int)
     tag: qd.Tensor = field(int)
     partition_idx: qd.Tensor = field(int)
@@ -144,6 +152,14 @@ class TrianglesInfo(Data, kind=DataKind.CONSTANT, shape=(CONTACT_TRIANGLES,)):
 
     verts_idx: qd.Tensor = field((int, 3))
     area_weight: qd.Tensor = field(float)
+    is_shell: qd.Tensor = field(bool)
+
+
+class ElementPairsInfo(Data, kind=DataKind.CONSTANT, shape=(CONTACT_ELEMENTS, CONTACT_ELEMENTS)):
+    """Friction and barrier stiffness of every ordered pair of contact elements, from the contact tabular."""
+
+    friction_mu: qd.Tensor = field(float)
+    resistance: qd.Tensor = field(float)
 
 
 class ContactVertices(Data, kind=DataKind.SCRATCH, shape=(CONTACT_VERTICES, ENVS)):
@@ -186,18 +202,28 @@ class VerticesKappa(Data, kind=DataKind.STATE, shape=(CONTACT_VERTICES, ENVS)):
     iter_min_gap: qd.Tensor = field(float)
 
 
+class VerticesNormal(Data, kind=DataKind.SCRATCH, shape=(CONTACT_VERTICES, ENVS)):
+    """Area-weighted unit normals of the contact vertices at the lagged positions, zero off the cloth shells."""
+
+    normal_sum: qd.Tensor = field((float, 3))
+    normal_norm_sum: qd.Tensor = field(float)
+    normal: qd.Tensor = field((float, 3))
+
+
 class ContactState(Data, kind=DataKind.STATE):
     """Runtime state and scratch of IPC contact."""
 
     halfplanes: Halfplanes = field(labels=HALFPLANES_LABEL)
     vertices_kappa: VerticesKappa
     vertices: ContactVertices
+    vertices_normal: VerticesNormal = field(labels=STICKY_NORMALS_LABEL)
 
 
 class ContactInfo(Data, kind=DataKind.CONSTANT):
     """Scalar model parameters and shared topology of IPC contact."""
 
     halfplanes_geom_idx: qd.Tensor = field(int, shape=(HALFPLANES,), labels=HALFPLANES_LABEL)
+    halfplanes_element_idx: qd.Tensor = field(int, shape=(HALFPLANES,), labels=HALFPLANES_LABEL)
     substep_dt: qd.Tensor = field(float, shape=())
     friction_eps_v: qd.Tensor = field(float, shape=())
     ccd_eta: qd.Tensor = field(float, shape=())
@@ -217,9 +243,11 @@ class ContactInfo(Data, kind=DataKind.CONSTANT):
     kappa_relax_time: qd.Tensor = field(float, shape=())
     kappa_hysteresis: qd.Tensor = field(float, shape=())
     min_gap_unrecorded: qd.Tensor = field(float, shape=())
+    normal_norm_ratio_min: qd.Tensor = field(float, shape=())
     vertices: VerticesInfo
     edges: EdgesInfo
     triangles: TrianglesInfo
+    element_pairs: ElementPairsInfo
 
 
 class PartitionsInfo(Data, kind=DataKind.CONSTANT, shape=(PARTITIONS,)):
@@ -258,11 +286,16 @@ class ContactPairs(Data, kind=DataKind.SCRATCH):
 
 
 class LaggedPairs(Data, kind=DataKind.SCRATCH):
-    """Pairs frozen when the substep opens, with their lagged closest-feature flags and barrier normal forces."""
+    """Pairs frozen when the substep opens, with their lagged closest-feature flags and barrier normal forces.
+
+    `pt_beta` is the adhesion intensity of each PT pair over the substep, zero where the pair has no adhesion or its
+    sticky faces are not engaged.
+    """
 
     pt_idx: qd.Tensor = field((int, 3), shape=(PT_PAIRS,), ndarray=True)
     pt_flag: qd.Tensor = field(int, shape=(PT_PAIRS,), ndarray=True)
     pt_normal_force: qd.Tensor = field(float, shape=(PT_PAIRS,), ndarray=True)
+    pt_beta: qd.Tensor = field(float, shape=(PT_PAIRS,), ndarray=True, labels=ADHESION_LABEL)
     ee_idx: qd.Tensor = field((int, 3), shape=(EE_PAIRS,), ndarray=True)
     ee_flag: qd.Tensor = field(int, shape=(EE_PAIRS,), ndarray=True)
     ee_normal_force: qd.Tensor = field(float, shape=(EE_PAIRS,), ndarray=True)
@@ -303,7 +336,10 @@ class BlockRoutes(HandlerGroup):
 
 @qd.func
 def func_pair_parameters(i_prim_a: int, i_prim_b: int, contact_info: ContactInfo, is_edge_edge: bool):
-    """Return the 4-vertex stencil and barrier/friction parameters of a PT or EE pair."""
+    """Return the 4-vertex stencil and barrier/friction parameters of a PT or EE pair.
+
+    The friction and the barrier stiffness are those of the element pair of the two sides in the contact tabular.
+    """
     verts_idx = qd.Vector.zero(gs.qd_int, 4)
     d_hat_a = gs.qd_float(0.0)
     d_hat_b = gs.qd_float(0.0)
@@ -339,14 +375,13 @@ def func_pair_parameters(i_prim_a: int, i_prim_b: int, contact_info: ContactInfo
     d_hat = 0.5 * (d_hat_a + d_hat_b)
     thickness = thickness_a + thickness_b
     area_weight = qd.min(area_a, area_b) * d_hat / 4.0
+    # The element pair of the stencil is that of the first vertex of each side
     i_v_a = verts_idx[0]
     i_v_b = qd.select(is_edge_edge, verts_idx[2], verts_idx[1])
-    resistance_a = contact_info.vertices.resistance[i_v_a]
-    resistance_b = contact_info.vertices.resistance[i_v_b]
-    resistance = qd.max(resistance_a, resistance_b)
-    if resistance_a > 0.0 and resistance_b > 0.0:
-        resistance = 0.5 * (resistance_a + resistance_b)
-    friction_mu = 0.5 * (contact_info.vertices.friction_mu[i_v_a] + contact_info.vertices.friction_mu[i_v_b])
+    i_e_a = contact_info.vertices.element_idx[i_v_a]
+    i_e_b = contact_info.vertices.element_idx[i_v_b]
+    resistance = contact_info.element_pairs.resistance[i_e_a, i_e_b]
+    friction_mu = contact_info.element_pairs.friction_mu[i_e_a, i_e_b]
     return verts_idx, d_hat, thickness, area_weight, resistance, friction_mu
 
 
@@ -551,6 +586,7 @@ def _func_assemble_pairs(
     contact_blocks: ContactBlocks,
     contact_state: ContactState,
     contact_info: ContactInfo,
+    contact_config: qd.template(),
     model: qd.template(),
 ):
     """Assemble PT/EE barrier and friction gradients and PSD Hessian blocks in vertex space (one `func_pair_terms`)."""
@@ -563,6 +599,7 @@ def _func_assemble_pairs(
         pair = qd.Vector.zero(gs.qd_int, 3)
         flag_lagged = gs.qd_int(0)
         normal_force = gs.qd_float(0.0)
+        beta = gs.qd_float(0.0)
         is_edge_edge = False
         is_friction = False
         i_loc = gs.qd_int(0)
@@ -579,6 +616,8 @@ def _func_assemble_pairs(
             pair = lagged_pairs.pt_idx[i_loc]
             flag_lagged = lagged_pairs.pt_flag[i_loc]
             normal_force = lagged_pairs.pt_normal_force[i_loc]
+            if qd.static(contact_config.has_adhesion):
+                beta = lagged_pairs.pt_beta[i_loc]
         else:
             is_edge_edge = True
             is_friction = True
@@ -593,6 +632,7 @@ def _func_assemble_pairs(
             pair[2],
             flag_lagged,
             normal_force,
+            beta,
             contact_state,
             contact_info,
             is_assembly=True,
@@ -712,12 +752,15 @@ def func_filter_sub_pairs(
 def _func_freeze_lagged_pairs(
     contact_pairs: ContactPairs,
     lagged_pairs: LaggedPairs,
+    adhesion_slots: qd.RuntimeTyped,
     contact_state: ContactState,
     contact_info: ContactInfo,
+    contact_config: qd.template(),
+    model: qd.template(),
     penetration_errno: int,
     errno: qd.Tensor,
 ):
-    """Freeze friction pairs and their barrier normal forces at the start of the substep."""
+    """Freeze friction pairs, their barrier normal forces and adhesion intensities at the start of the substep."""
     for _ in range(1):
         lagged_pairs.n_pairs[0] = 0
         lagged_pairs.n_pairs[1] = 0
@@ -763,6 +806,10 @@ def _func_freeze_lagged_pairs(
                 lagged_pairs.pt_idx[i_f] = pair
                 lagged_pairs.pt_flag[i_f] = flag
                 lagged_pairs.pt_normal_force[i_f] = normal_force
+                if qd.static(contact_config.has_adhesion):
+                    lagged_pairs.pt_beta[i_f] = model.func_lagged_beta(
+                        i_b, pair[2], verts_idx, x, adhesion_slots, contact_state, contact_info
+                    )
 
 
 @dataclass(frozen=True)
@@ -773,6 +820,7 @@ class ContactDynamic:
     pairs: ContactPairs
     lagged_pairs: LaggedPairs
     blocks: ContactBlocks
+    adhesion_slots: Data
 
 
 # ------------------------------------------------------------------------------------
@@ -790,15 +838,19 @@ class ContactSystem:
         substep_dt: float,
         n_halfplane_vertices: int,
         surface: SurfacePrimitives,
+        element_pairs_friction_mu: np.ndarray,
+        element_pairs_resistance: np.ndarray,
         halfplanes_geom_idx: list[int],
+        halfplanes_element_idx: list[int],
         dyn_state: DynState | None,
         dyn_info: DynInfo | None,
+        model: "IPCContactModel",
         options: IPCCouplerOptions,
     ) -> None:
         self._n_envs = n_envs
         self._dyn_state = dyn_state
         self._dyn_info = dyn_info
-        self._model = None
+        self._model = model
         self._partitions_n_vertices: list[int] = []
         self._partitions_is_screw_path: list[bool] = []
         self.gradient_routes = GradientRoutes()
@@ -824,6 +876,7 @@ class ContactSystem:
                 CONTACT_VERTICES: n_vertices,
                 CONTACT_EDGES: n_edges,
                 CONTACT_TRIANGLES: n_triangles,
+                CONTACT_ELEMENTS: len(element_pairs_resistance),
             },
             values={
                 "substep_dt": substep_dt,
@@ -845,6 +898,7 @@ class ContactSystem:
                 "kappa_relax_time": 0.4,
                 "kappa_hysteresis": 2.0,
                 "min_gap_unrecorded": float(np.finfo(gs.np_float).max),
+                "normal_norm_ratio_min": 1e-6,
             },
             unused={
                 HALFPLANES_LABEL: not has_halfplanes,
@@ -857,15 +911,18 @@ class ContactSystem:
                 HALFPLANE_VERTICES: n_halfplane_vertices,
                 CONTACT_VERTICES: n_vertices,
             },
-            unused={HALFPLANES_LABEL: not has_halfplanes},
+            unused={HALFPLANES_LABEL: not has_halfplanes, STICKY_NORMALS_LABEL: not model.has_sticky_normals},
         )
 
         # Upload shared constant surface parameters
         self.contact_info.vertices.thickness.from_numpy(surface.vertices_thickness.astype(gs.np_float, copy=False))
         self.contact_info.vertices.d_hat.from_numpy(surface.vertices_d_hat.astype(gs.np_float, copy=False))
         self.contact_info.vertices.area_weight.from_numpy(surface.vertices_area_weight.astype(gs.np_float, copy=False))
-        self.contact_info.vertices.resistance.from_numpy(surface.vertices_resistance.astype(gs.np_float, copy=False))
-        self.contact_info.vertices.friction_mu.from_numpy(surface.vertices_friction_mu.astype(gs.np_float, copy=False))
+        self.contact_info.vertices.element_idx.from_numpy(surface.vertices_element_idx.astype(gs.np_int, copy=False))
+        self.contact_info.element_pairs.friction_mu.from_numpy(
+            element_pairs_friction_mu.astype(gs.np_float, copy=False)
+        )
+        self.contact_info.element_pairs.resistance.from_numpy(element_pairs_resistance.astype(gs.np_float, copy=False))
         self.contact_info.vertices.body_idx.from_numpy(surface.vertices_body_idx.astype(gs.np_int, copy=False))
         self.contact_info.vertices.tag.from_numpy(surface.vertices_tag.astype(gs.np_int, copy=False))
         self.contact_info.edges.verts_idx.from_numpy(surface.edges_verts_idx.astype(gs.np_int, copy=False))
@@ -875,8 +932,10 @@ class ContactSystem:
         self.contact_info.triangles.area_weight.from_numpy(
             surface.triangles_area_weight.astype(gs.np_float, copy=False)
         )
+        self.contact_info.triangles.is_shell.from_numpy(surface.triangles_is_shell)
         if has_halfplanes:
             self.contact_info.halfplanes_geom_idx.from_numpy(np.array(halfplanes_geom_idx, dtype=gs.np_int))
+            self.contact_info.halfplanes_element_idx.from_numpy(np.array(halfplanes_element_idx, dtype=gs.np_int))
 
         unrecorded = float(np.finfo(gs.np_float).max)
         self.contact_state.vertices_kappa.scale.from_numpy(np.ones((n_vertices, n_envs), dtype=gs.np_float))
@@ -900,11 +959,6 @@ class ContactSystem:
             self._init_pair_capacity,
             self.retire,
         )
-
-    def set_model(self, model) -> None:
-        """Register the contact model computing the energy, gradient, and Hessian of every contact stencil."""
-        assert self._model is None, "ContactSystem accepts a single contact model."
-        self._model = model
 
     def add_vertex_partition(self, n_vertices: int, *, is_screw_path: bool) -> int:
         """Register the next contiguous range of contact vertices, owned by one body system, and return its index.
@@ -942,7 +996,6 @@ class ContactSystem:
 
     def build(self, stages: NewtonStages) -> None:
         """Register contact term adaptation, assembly, energy, and step filtering into the Newton stages."""
-        assert self._model is not None
         n_vertices = self.contact_info.vertices.partition_idx.shape[0]
         assert sum(self._partitions_n_vertices) == n_vertices
         # Halfplanes act on the vertices of the first partition alone
@@ -952,7 +1005,12 @@ class ContactSystem:
         has_screw_paths = self.screw_paths is not None
         if not has_screw_paths:
             self.screw_paths = ScrewPaths(sizes={CONTACT_VERTICES: n_vertices, ENVS: self._n_envs}, unused=True)
-        self.contact_config = ContactConfig(has_halfplanes=self._has_halfplanes, has_screw_paths=has_screw_paths)
+        self.contact_config = ContactConfig(
+            has_halfplanes=self._has_halfplanes,
+            has_screw_paths=has_screw_paths,
+            has_adhesion=self._model.has_adhesion,
+            has_sticky_normals=self._model.has_sticky_normals,
+        )
         self.partitions_info = PartitionsInfo(sizes={PARTITIONS: len(self._partitions_n_vertices)})
         partitions_end = np.cumsum(self._partitions_n_vertices)
         self.partitions_info.vertex_start.from_numpy((partitions_end - self._partitions_n_vertices).astype(gs.np_int))
@@ -966,6 +1024,8 @@ class ContactSystem:
         stages.sorted_assembles.add(self)
         stages.energies.add(self)
         stages.step_filters.add(self)
+        if self._model.has_adhesion:
+            stages.state_evolutions.add(self)
 
     @property
     def dynamic(self) -> ContactDynamic:
@@ -976,6 +1036,7 @@ class ContactSystem:
             pairs=self.pairs,
             lagged_pairs=self.lagged_pairs,
             blocks=self.blocks,
+            adhesion_slots=self._model.adhesion_slots_dynamic,
         )
 
     def iter_fixed_data(self) -> Iterator[DataItem | ConfigItem]:
@@ -988,6 +1049,7 @@ class ContactSystem:
         if self.screw_paths is not None:
             yield from iter_data(self, "screw_paths")
         yield from self.broad_phase.iter_fixed_data()
+        yield from self._model.iter_fixed_data()
 
     def retire(self, struct: Data) -> None:
         """Free all state arrays of a dynamically grown struct and keep its Python shell alive until destroy()."""
@@ -1017,7 +1079,10 @@ class ContactSystem:
             if self.lagged_pairs is not None:
                 self.retire(self.lagged_pairs)
             n_partitions = len(self._partitions_n_vertices)
-            self.lagged_pairs = LaggedPairs(sizes={PT_PAIRS: capacity, EE_PAIRS: capacity, PARTITIONS: n_partitions})
+            self.lagged_pairs = LaggedPairs(
+                sizes={PT_PAIRS: capacity, EE_PAIRS: capacity, PARTITIONS: n_partitions},
+                unused={ADHESION_LABEL: not self._model.has_adhesion},
+            )
 
     def _alloc_blocks(self, capacity: int) -> None:
         if self.blocks is not None:
@@ -1043,6 +1108,7 @@ class ContactSystem:
             if struct is not None:
                 self.retire(struct)
         self._retired.clear()
+        self._model.destroy()
 
     # ---------------------- Coupler search & intersection stages (@qd.func) --------------
 
@@ -1216,12 +1282,41 @@ class ContactSystem:
 
     @qd.func(requires_top_level=True)
     def func_init_solve(self, contact_dyn: qd.RuntimeTyped, errno: qd.Tensor):
-        """Freeze substep friction pairs, sync halfplanes, and update per-solve adaptive kappa."""
+        """Compute the sticky normals, freeze substep friction pairs, sync halfplanes, and update adaptive kappa."""
+        if qd.static(self.contact_config.has_sticky_normals):
+            for i_v, i_b in qd.ndrange(*self.contact_state.vertices_normal.normal_norm_sum.shape):
+                self.contact_state.vertices_normal.normal_sum[i_v, i_b] = qd.Vector.zero(gs.qd_float, 3)
+                self.contact_state.vertices_normal.normal_norm_sum[i_v, i_b] = 0.0
+            # The unnormalized normal of a face weights it by its area
+            for i_t, i_b in qd.ndrange(
+                self.contact_info.triangles.is_shell.shape[0], self.contact_state.vertices_normal.normal.shape[1]
+            ):
+                if self.contact_info.triangles.is_shell[i_t]:
+                    tri = self.contact_info.triangles.verts_idx[i_t]
+                    i_v1, i_v2, i_v3 = tri[0], tri[1], tri[2]
+                    x1 = self.contact_state.vertices.pos_lagged[i_v1, i_b]
+                    normal = (self.contact_state.vertices.pos_lagged[i_v2, i_b] - x1).cross(
+                        self.contact_state.vertices.pos_lagged[i_v3, i_b] - x1
+                    )
+                    normal_norm = normal.norm()
+                    for k in qd.static(range(3)):
+                        i_v = tri[k]
+                        qd.atomic_add(self.contact_state.vertices_normal.normal_sum[i_v, i_b], normal)
+                        qd.atomic_add(self.contact_state.vertices_normal.normal_norm_sum[i_v, i_b], normal_norm)
+            for i_v, i_b in qd.ndrange(*self.contact_state.vertices_normal.normal_norm_sum.shape):
+                self.contact_state.vertices_normal.normal[i_v, i_b] = func_vertex_normal(
+                    self.contact_state.vertices_normal.normal_sum[i_v, i_b],
+                    self.contact_state.vertices_normal.normal_norm_sum[i_v, i_b],
+                    self.contact_info.normal_norm_ratio_min[None],
+                )
         _func_freeze_lagged_pairs(
             contact_dyn.pairs,
             contact_dyn.lagged_pairs,
+            contact_dyn.adhesion_slots,
             self.contact_state,
             self.contact_info,
+            self.contact_config,
+            self._model,
             int(NEWTON_ERROR_CODE.INVALID_INITIAL_STATE),
             errno,
         )
@@ -1243,9 +1338,10 @@ class ContactSystem:
                     qd.atomic_or(errno[i_b], int(NEWTON_ERROR_CODE.INVALID_INITIAL_STATE))
                 friction_force = gs.qd_float(0.0)
                 if distance < thickness + d_hat and distance > thickness:
-                    friction_force = func_barrier_normal_force(
-                        distance * distance, d_hat, thickness, self.contact_info.vertices.resistance[i_v]
-                    )
+                    i_e_v = self.contact_info.vertices.element_idx[i_v]
+                    i_e_h = self.contact_info.halfplanes_element_idx[i_h]
+                    resistance = self.contact_info.element_pairs.resistance[i_e_v, i_e_h]
+                    friction_force = func_barrier_normal_force(distance * distance, d_hat, thickness, resistance)
                 self.contact_state.halfplanes.friction_force[i_v, i_h, i_b] = friction_force
         for i_v, i_b in qd.ndrange(*self.contact_state.vertices_kappa.scale.shape):
             dt = self.contact_info.substep_dt[None]
@@ -1308,6 +1404,7 @@ class ContactSystem:
             contact_dyn.blocks,
             self.contact_state,
             self.contact_info,
+            self.contact_config,
             self._model,
         )
         func_sort_triplets(contact_dyn.blocks.matrix)
@@ -1426,6 +1523,7 @@ class ContactSystem:
                 pair = qd.Vector.zero(gs.qd_int, 3)
                 flag = gs.qd_int(0)
                 normal_force = gs.qd_float(0.0)
+                beta = gs.qd_float(0.0)
                 is_edge_edge = False
                 is_friction = False
                 if i_pair < n_pt:
@@ -1439,6 +1537,8 @@ class ContactSystem:
                     pair = contact_dyn.lagged_pairs.pt_idx[i_loc]
                     flag = contact_dyn.lagged_pairs.pt_flag[i_loc]
                     normal_force = contact_dyn.lagged_pairs.pt_normal_force[i_loc]
+                    if qd.static(self.contact_config.has_adhesion):
+                        beta = contact_dyn.lagged_pairs.pt_beta[i_loc]
                 else:
                     is_edge_edge = True
                     is_friction = True
@@ -1455,6 +1555,7 @@ class ContactSystem:
                         pair[2],
                         flag,
                         normal_force,
+                        beta,
                         self.contact_state,
                         self.contact_info,
                         is_assembly=False,
@@ -1462,6 +1563,13 @@ class ContactSystem:
                         is_friction=is_friction,
                     )
             func_add_by_key(i_b_key, energy, energies)
+
+    @qd.func(requires_top_level=True)
+    def func_evolve(self, envs: NewtonEnvsState, contact_dyn: qd.RuntimeTyped, errno: qd.Tensor):
+        """Evolve the history of the contact model with the state of the substep once it is committed."""
+        self._model.func_evolve(
+            contact_dyn.lagged_pairs, contact_dyn.adhesion_slots, self.contact_state, self.contact_info, errno
+        )
 
     @qd.func(requires_top_level=True)
     def func_filter_step(self, envs_mask: qd.Tensor, alpha_max: qd.Tensor, contact_dyn: qd.RuntimeTyped):

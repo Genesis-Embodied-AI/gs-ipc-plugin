@@ -52,8 +52,7 @@ class FEMShell(NamedTuple):
     bending_E: float
     strain_limit_multiplier: float
     contact_thickness: float
-    contact_resistance: float
-    friction_mu: float
+    element_idx: int
 
 
 class FEMShellRest(NamedTuple):
@@ -174,8 +173,7 @@ def build_fem_contact_surface(shells: list[FEMShell], options: IPCCouplerOptions
                 vertices_thickness=np.full(n_vertices, shell.contact_thickness, dtype=gs.np_float),
                 vertices_d_hat=np.full(n_vertices, d_hat, dtype=gs.np_float),
                 vertices_area_weight=vertices_area_weight,
-                vertices_resistance=np.full(n_vertices, shell.contact_resistance, dtype=gs.np_float),
-                vertices_friction_mu=np.full(n_vertices, shell.friction_mu, dtype=gs.np_float),
+                vertices_element_idx=np.full(n_vertices, shell.element_idx, dtype=gs.np_int),
                 vertices_body_idx=np.full(n_vertices, i_body, dtype=gs.np_int),
                 vertices_tag=np.full(n_vertices, tag, dtype=gs.np_int),
                 edges_verts_idx=edges_verts_idx + shell.v_start,
@@ -183,6 +181,7 @@ def build_fem_contact_surface(shells: list[FEMShell], options: IPCCouplerOptions
                 edges_rest_length_sq=edges_rest_length_sq,
                 triangles_verts_idx=shell.tris + shell.v_start,
                 triangles_area_weight=areas,
+                triangles_is_shell=np.ones(len(shell.tris), dtype=bool),
             )
         )
     return SurfacePrimitives(*[np.concatenate(arrays) for arrays in zip(*shells_primitives)])

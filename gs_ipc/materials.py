@@ -1,12 +1,15 @@
-"""Cloth material and constitutive kernels for the Incremental Potential Contact (IPC) coupler."""
+"""Cloth and rigid materials for the Incremental Potential Contact (IPC) coupler."""
 
 import math
-from typing import Literal
+from typing import Annotated, Literal
 
 import quadrants as qd
 
 import genesis as gs
+from genesis.engine.materials.base import EntityOnly
 from genesis.typing import NonNegativeFloat, PositiveFloat
+
+from .contact import ContactElement
 
 
 class IPCCloth(gs.materials.FEM.Cloth):
@@ -14,7 +17,8 @@ class IPCCloth(gs.materials.FEM.Cloth):
     Cloth material for thin shell/membrane simulation using the Incremental Potential Contact (IPC) coupler.
 
     Extends ``gs.materials.FEM.Cloth`` with Baraff-Witkin membrane stretch and shear stiffness, cubic strain limiting
-    under tension, quadratic or dihedral-angle hinge bending, and independent contact thickness.
+    under tension, quadratic or dihedral-angle hinge bending, independent contact thickness, and ``ContactTabular``
+    element binding.
 
     Parameters
     ----------
@@ -46,6 +50,10 @@ class IPCCloth(gs.materials.FEM.Cloth):
         Friction coefficient of contacts. Defaults to 0.05.
     contact_resistance : float | None, optional
         Contact stiffness override (Pa). If None, uses the coupler default. Defaults to None.
+    contact_element : ContactElement | None, optional
+        The contact element of the entities of this material in ``IPCCouplerOptions.contact_tabular``, which
+        sets their friction, contact stiffness and adhesion against every other element. If None, the default element
+        of the tabular. Defaults to None.
     """
 
     shear_modulus: PositiveFloat | None = None
@@ -54,6 +62,22 @@ class IPCCloth(gs.materials.FEM.Cloth):
     bending_E: NonNegativeFloat | None = None
     contact_thickness: NonNegativeFloat | None = None
     friction_mu: NonNegativeFloat = 0.05
+    contact_element: ContactElement | None = None
+
+
+class IPCRigid(gs.materials.Rigid):
+    """
+    Rigid material extending ``gs.materials.Rigid`` with a ``ContactTabular`` element binding for IPC.
+
+    Parameters
+    ----------
+    contact_element : ContactElement | None, optional
+        The contact element of this entity in ``IPCCouplerOptions.contact_tabular``, which sets its friction,
+        contact stiffness and adhesion against every other element. If None, the default element of the tabular.
+        Defaults to None.
+    """
+
+    contact_element: Annotated[ContactElement | None, EntityOnly] = None
 
 
 # ------------------------------------------------------------------------------------
