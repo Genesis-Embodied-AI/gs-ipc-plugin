@@ -2,71 +2,56 @@ import copy
 import math
 import xml.etree.ElementTree as ET
 
-import numpy as np
 import pytest
 import torch
-
 import trimesh
+
+import quadrants as qd
 
 import genesis as gs
 from genesis.engine.couplers import LegacyCoupler
+from genesis.utils.mesh import create_grid
 from gs_ipc import (
     Adhesion,
     ContactElement,
     ContactRow,
     ContactTabular,
     IPCCloth,
-    IPCRigid,
     IPCCoupler,
     IPCCouplerOptions,
+    IPCElastic,
+    IPCRigid,
+)
+from gs_ipc.materials import (
+    func_isotropic_frame_block,
+    func_stable_neohookean_energy,
+    func_stable_neohookean_hessian_frame,
+    func_stable_neohookean_pk1,
+    func_tet_deformation_gradient,
 )
 
 from .utils.assertions import assert_allclose
 
 
-def _export_cloth_grid(asset_tmp_path, name: str, n_side: int, span: float):
-    xs = np.linspace(-0.5 * span, 0.5 * span, n_side)
-    ys = np.linspace(-0.5 * span, 0.5 * span, n_side)
-    verts = np.array([[x, y, 0.0] for y in ys for x in xs], dtype=np.float64)
-    faces = []
-    for j in range(n_side - 1):
-        for i in range(n_side - 1):
-            v00 = j * n_side + i
-            v10 = v00 + 1
-            v01 = v00 + n_side
-            v11 = v01 + 1
-            faces.append([v00, v10, v11])
-            faces.append([v00, v11, v01])
-    path = asset_tmp_path / f"{name}.obj"
-    trimesh.Trimesh(vertices=verts, faces=np.array(faces, dtype=np.int64)).export(str(path))
+@pytest.fixture(scope="session")
+def cloth_grid_mesh(asset_tmp_path):
+    n_side = 9
+    path = asset_tmp_path / "ipc_cloth_grid.obj"
+    create_grid(size=(0.4, 0.4), n_cells=(n_side - 1, n_side - 1)).export(str(path))
     corners = [0, n_side - 1, (n_side - 1) * n_side, n_side * n_side - 1]
     center = [(n_side // 2) * n_side + (n_side // 2)]
     return str(path), corners, center
 
 
 @pytest.fixture(scope="session")
-def cloth_grid_mesh(asset_tmp_path):
-    return _export_cloth_grid(asset_tmp_path, "ipc_cloth_grid", n_side=9, span=0.4)
-
-
-@pytest.fixture(scope="session")
 def cloth_strip_mesh(asset_tmp_path):
-    xs = np.linspace(-0.05, 0.05, 11)
-    ys = np.linspace(-0.01, 0.01, 3)
-    verts = np.array([[x, y, 0.0] for y in ys for x in xs])
-    faces = []
-    for j in range(len(ys) - 1):
-        for i in range(len(xs) - 1):
-            v00 = j * len(xs) + i
-            faces.append([v00, v00 + 1, v00 + len(xs) + 1])
-            faces.append([v00, v00 + len(xs) + 1, v00 + len(xs)])
     path = asset_tmp_path / "ipc_cloth_strip.obj"
-    trimesh.Trimesh(vertices=verts, faces=np.array(faces)).export(str(path))
+    create_grid(size=(0.1, 0.02), n_cells=(10, 2)).export(str(path))
     return str(path)
 
 
 @pytest.fixture(scope="session")
-def parallel_gripper_mjcf():
+def parallel_gripper():
     mjcf = ET.Element("mujoco", model="parallel_gripper")
     worldbody = ET.SubElement(mjcf, "worldbody")
     base = ET.SubElement(worldbody, "body", name="base", pos="0 0 0.25")
@@ -89,7 +74,7 @@ def parallel_gripper_mjcf():
             size="0.02 0.14 0.04",
             mass="1.0",
         )
-    return ET.tostring(mjcf, encoding="unicode")
+    return mjcf
 
 
 def test_cloth_ground_contact_and_constraints(show_viewer, cloth_grid_mesh):
@@ -116,7 +101,7 @@ def test_cloth_ground_contact_and_constraints(show_viewer, cloth_grid_mesh):
         show_viewer=show_viewer,
     )
     scene.add_entity(
-        morph=gs.morphs.Plane(),
+        gs.morphs.Plane(),
     )
     cloth_a = scene.add_entity(
         morph=gs.morphs.Mesh(
@@ -204,18 +189,10 @@ def test_geometry_change_tracking_and_intersection_check(show_viewer, cloth_grid
     trimesh.Trimesh(
         [(0.0, 0.0, 0.0), (0.1, 0.0, 0.0), (0.0, 0.1, 0.0), (0.2, 0.0, 0.0)], [(0, 1, 2), (0, 1, 3)]
     ).export(degenerate_file)
-    scene = gs.Scene(
-        coupler_options=IPCCouplerOptions(),
-        show_viewer=show_viewer,
-    )
-    scene.add_entity(
-        morph=gs.morphs.Mesh(
-            file=degenerate_file,
-        ),
-        material=IPCCloth(),
-    )
+    bad_scene = gs.Scene(coupler_options=IPCCouplerOptions(), show_viewer=False)
+    bad_scene.add_entity(morph=gs.morphs.Mesh(file=degenerate_file), material=IPCCloth())
     with pytest.raises(gs.GenesisException, match="positive area"):
-        scene.build()
+        bad_scene.build()
 
     scene = gs.Scene(
         coupler_options=IPCCouplerOptions(
@@ -231,10 +208,10 @@ def test_geometry_change_tracking_and_intersection_check(show_viewer, cloth_grid
         show_viewer=show_viewer,
     )
     scene.add_entity(
-        morph=gs.morphs.Plane(),
+        gs.morphs.Plane(),
     )
     scene.add_entity(
-        morph=gs.morphs.Box(
+        gs.morphs.Box(
             pos=(0.0, 0.0, BOX_Z),
             fixed=True,
             size=(0.2, 0.2, 0.2),
@@ -297,7 +274,7 @@ def test_static_rigid_proxy_cloth_drape(show_viewer, cloth_grid_mesh):
         show_viewer=show_viewer,
     )
     scene.add_entity(
-        morph=gs.morphs.Box(
+        gs.morphs.Box(
             pos=(0.0, 0.0, BOX_Z),
             fixed=True,
             size=(2.0 * BOX_HALF, 2.0 * BOX_HALF, 2.0 * BOX_HALF),
@@ -355,7 +332,7 @@ def test_moving_rigid_cloth_two_way_coupling(show_viewer, cloth_grid_mesh):
         show_viewer=show_viewer,
     )
     scene.add_entity(
-        morph=gs.morphs.Plane(),
+        gs.morphs.Plane(),
     )
     cloth = scene.add_entity(
         morph=gs.morphs.Mesh(
@@ -390,7 +367,7 @@ def test_moving_rigid_cloth_two_way_coupling(show_viewer, cloth_grid_mesh):
 
     box_pos = box.get_pos()
     cloth_pos = cloth.get_verts_pos()
-    cloth_min_z = cloth_pos[..., 2].min(dim=-1).values
+    cloth_min_z = cloth_pos[..., 2].amin(dim=-1)
     box_bottom_z = box_pos[..., 2] - BOX_HALF_Z
 
     assert_allclose(cloth_pos[..., corners, :], corner_pos, atol=1e-6)
@@ -405,7 +382,8 @@ def test_moving_rigid_cloth_two_way_coupling(show_viewer, cloth_grid_mesh):
     assert len(scene.sim.coupler.find_intersections()) == 0
 
 
-def test_articulated_gripper_cloth_interaction(show_viewer, cloth_grid_mesh, parallel_gripper_mjcf):
+@pytest.mark.parametrize("model_name", ["parallel_gripper"])
+def test_articulated_gripper_cloth_interaction(show_viewer, cloth_grid_mesh, xml_path):
     N_ENVS = 2
     N_STEPS = 30
 
@@ -425,11 +403,11 @@ def test_articulated_gripper_cloth_interaction(show_viewer, cloth_grid_mesh, par
         show_viewer=show_viewer,
     )
     scene.add_entity(
-        morph=gs.morphs.Plane(),
+        gs.morphs.Plane(),
     )
     gripper = scene.add_entity(
-        morph=gs.morphs.MJCF(
-            file=parallel_gripper_mjcf,
+        gs.morphs.MJCF(
+            file=xml_path,
         ),
     )
     cloth = scene.add_entity(
@@ -562,24 +540,31 @@ def test_contact_tabular_vs_materials_consistency(show_viewer, cloth_grid_mesh, 
 
     mesh_path, _, _ = cloth_grid_mesh
     tabular = ContactTabular()
-    cloth_element, box_element, plane_element = (tabular.create(name) for name in ("cloth", "box", "plane"))
+    cloth_element, elastic_element, box_element, plane_element = (
+        tabular.create(name) for name in ("cloth", "elastic", "box", "plane")
+    )
     tabular.insert(cloth_element, cloth_element, friction_rate=0.3, resistance=2e4)
     tabular.insert(cloth_element, box_element, friction_rate=0.5 * (0.3 + 0.6), resistance=2e4)
     tabular.insert(cloth_element, plane_element, friction_rate=0.3, resistance=2e4)
+    tabular.insert(elastic_element, elastic_element, friction_rate=0.4, resistance=5e4)
+    tabular.insert(elastic_element, plane_element, friction_rate=0.4, resistance=5e4)
 
-    clouds = []
-    for contact_tabular, plane_material, box_material, cloth_material in (
+    cloth_clouds = []
+    elastic_clouds = []
+    for contact_tabular, plane_material, box_material, cloth_material, elastic_material in (
         (
             None,
             gs.materials.Rigid(),
             gs.materials.Rigid(coup_friction=0.6),
             IPCCloth(friction_mu=0.3, contact_resistance=2e4),
+            IPCElastic(E=5e4, nu=0.35, rho=1000.0, friction_mu=0.4, contact_resistance=5e4),
         ),
         (
             tabular,
             IPCRigid(contact_element=plane_element),
             IPCRigid(contact_element=box_element),
             IPCCloth(contact_element=cloth_element),
+            IPCElastic(E=5e4, nu=0.35, rho=1000.0, contact_element=elastic_element),
         ),
     ):
         scene = gs.Scene(
@@ -587,8 +572,8 @@ def test_contact_tabular_vs_materials_consistency(show_viewer, cloth_grid_mesh, 
                 contact_tabular=contact_tabular,
             ),
             viewer_options=gs.options.ViewerOptions(
-                camera_pos=(0.0, -0.8, 0.4),
-                camera_lookat=(0.0, 0.0, 0.05),
+                camera_pos=(-0.15, -0.9, 0.4),
+                camera_lookat=(-0.15, 0.0, 0.05),
             ),
             show_viewer=show_viewer,
         )
@@ -599,8 +584,8 @@ def test_contact_tabular_vs_materials_consistency(show_viewer, cloth_grid_mesh, 
         scene.add_entity(
             morph=gs.morphs.Box(
                 pos=(0.1, 0.0, 0.03),
-                size=(0.1, 0.1, 0.06),
                 fixed=True,
+                size=(0.1, 0.1, 0.06),
             ),
             material=box_material,
         )
@@ -611,11 +596,20 @@ def test_contact_tabular_vs_materials_consistency(show_viewer, cloth_grid_mesh, 
             ),
             material=cloth_material,
         )
+        elastic = scene.add_entity(
+            morph=gs.morphs.Box(
+                pos=(-0.4, 0.0, 0.04),
+                size=(0.05, 0.05, 0.05),
+            ),
+            material=elastic_material,
+        )
         scene.build(n_envs=2)
         for _ in range(N_STEPS):
             scene.step()
-        clouds.append(cloth.get_verts_pos())
-    assert_allclose(clouds[0], clouds[1], tol=tol)
+        cloth_clouds.append(cloth.get_verts_pos())
+        elastic_clouds.append(elastic.get_verts_pos())
+    assert_allclose(cloth_clouds[0], cloth_clouds[1], tol=tol)
+    assert_allclose(elastic_clouds[0], elastic_clouds[1], tol=tol)
 
 
 def test_adhesion_hang_and_fall(show_viewer, cloth_strip_mesh):
@@ -655,15 +649,15 @@ def test_adhesion_hang_and_fall(show_viewer, cloth_strip_mesh):
         show_viewer=show_viewer,
     )
     scene.add_entity(
-        morph=gs.morphs.Plane(),
+        gs.morphs.Plane(),
     )
     strips = []
     for x, element in ((0.0, strip_sticky), (0.3, strip_plain)):
         scene.add_entity(
             morph=gs.morphs.Box(
                 pos=(x, 0.0, BOX_BOTTOM + 0.025),
-                size=(0.14, 0.04, 0.05),
                 fixed=True,
+                size=(0.14, 0.04, 0.05),
             ),
             material=IPCRigid(
                 contact_element=ceiling,
@@ -700,10 +694,10 @@ def test_adhesion_single_sided_incline(show_viewer, cloth_strip_mesh):
     GAP = 1.5e-3
 
     # The incline descends toward +x, its top face of normal (sin, 0, cos)
-    center = np.array([0.0, 0.0, 0.2])
-    normal = np.array([math.sin(SLOPE), 0.0, math.cos(SLOPE)])
-    downhill = np.array([math.cos(SLOPE), 0.0, -math.sin(SLOPE)])
-    downhill_t = torch.tensor(downhill, device=gs.device)
+    center = torch.tensor((0.0, 0.0, 0.2), dtype=gs.tc_float)
+    normal = torch.tensor((math.sin(SLOPE), 0.0, math.cos(SLOPE)), dtype=gs.tc_float)
+    downhill = torch.tensor((math.cos(SLOPE), 0.0, -math.sin(SLOPE)), dtype=gs.tc_float)
+    downhill_t = downhill.to(gs.device)
     duration = N_STEPS * DT
 
     # One strip sticks by the face it presses against the incline, the other one by its other face: the strips face up,
@@ -742,14 +736,14 @@ def test_adhesion_single_sided_incline(show_viewer, cloth_strip_mesh):
         show_viewer=show_viewer,
     )
     scene.add_entity(
-        morph=gs.morphs.Plane(),
+        gs.morphs.Plane(),
     )
     scene.add_entity(
         morph=gs.morphs.Box(
-            pos=center,
+            pos=center.tolist(),
             euler=(0.0, math.degrees(SLOPE), 0.0),
-            size=(0.4, 0.2, 2.0 * BOX_HALF_HEIGHT),
             fixed=True,
+            size=(0.4, 0.2, 2.0 * BOX_HALF_HEIGHT),
         ),
         material=IPCRigid(
             contact_element=incline,
@@ -758,7 +752,7 @@ def test_adhesion_single_sided_incline(show_viewer, cloth_strip_mesh):
     strips = [
         scene.add_entity(
             morph=gs.morphs.Mesh(
-                pos=center + (BOX_HALF_HEIGHT + GAP) * normal - 0.1 * downhill + (0.0, y, 0.0),
+                pos=(center + (BOX_HALF_HEIGHT + GAP) * normal - 0.1 * downhill + torch.tensor((0.0, y, 0.0))).tolist(),
                 euler=(0.0, math.degrees(SLOPE), 0.0),
                 file=cloth_strip_mesh,
             ),
@@ -783,27 +777,63 @@ def test_adhesion_single_sided_incline(show_viewer, cloth_strip_mesh):
             assert ((slide - slide_free).abs() < 0.1 * slide_free).all()
 
 
-def test_plugin_registration_and_rigid_options_validation(cloth_grid_mesh):
+def test_plugin_registration_and_options_validation(show_viewer, cloth_grid_mesh):
     mesh_path, _, _ = cloth_grid_mesh
 
     # Importing gs_ipc must not affect scenes that do not request IPCCouplerOptions
     default_scene = gs.Scene(show_viewer=False)
     assert isinstance(default_scene.sim.coupler, LegacyCoupler)
 
-    # Passing IPCCouplerOptions selects IPCCoupler, and plain gs.materials.FEM.Cloth is also accepted.
-    # A rigid entity with needs_coup=False is excluded from IPC contact proxies.
-    scene = gs.Scene(coupler_options=IPCCouplerOptions(kappa=1e4), show_viewer=False)
-    assert isinstance(scene.sim.coupler, IPCCoupler)
-    scene.add_entity(gs.morphs.Plane())
-    scene.add_entity(
-        morph=gs.morphs.Box(pos=(0.0, 0.0, 0.04), size=(0.1, 0.1, 0.08), fixed=True),
-        material=gs.materials.Rigid(needs_coup=False),
+    # Passing IPCCouplerOptions selects IPCCoupler, accepts plain FEM.Cloth and FEM.Elastic, and excludes needs_coup=False
+    scene = gs.Scene(
+        coupler_options=IPCCouplerOptions(
+            kappa=1e4,
+        ),
+        viewer_options=gs.options.ViewerOptions(
+            camera_pos=(0.0, -0.8, 0.4),
+            camera_lookat=(0.0, 0.0, 0.1),
+        ),
+        show_viewer=show_viewer,
     )
-    cloth = scene.add_entity(gs.morphs.Mesh(pos=(0.0, 0.0, 0.08), file=mesh_path), material=gs.materials.FEM.Cloth())
+    assert isinstance(scene.sim.coupler, IPCCoupler)
+    scene.add_entity(
+        gs.morphs.Plane(),
+    )
+    scene.add_entity(
+        morph=gs.morphs.Box(
+            pos=(0.0, 0.0, 0.04),
+            fixed=True,
+            size=(0.1, 0.1, 0.08),
+        ),
+        material=gs.materials.Rigid(
+            needs_coup=False,
+        ),
+    )
+    cloth = scene.add_entity(
+        morph=gs.morphs.Mesh(
+            pos=(0.0, 0.0, 0.08),
+            file=mesh_path,
+        ),
+        material=gs.materials.FEM.Cloth(),
+    )
+    sphere = scene.add_entity(
+        morph=gs.morphs.Sphere(
+            pos=(0.4, 0.0, 0.12),
+            radius=0.06,
+        ),
+        material=gs.materials.FEM.Elastic(
+            E=5e4,
+            nu=0.35,
+            rho=1000.0,
+        ),
+    )
     scene.build(n_envs=0)
     assert not scene.sim.coupler.has_moving_rigid_coupling
-    scene.step()
+    for _ in range(5):
+        scene.step()
     assert torch.isfinite(cloth.get_verts_pos()).all()
+    assert torch.isfinite(sphere.get_verts_pos()).all()
+    assert len(scene.sim.coupler.find_intersections()) == 0
 
     # Incompatible RigidOptions are refused at build time when moving rigid bodies join the KKT solve
     for rigid_kwargs, match in (
@@ -819,6 +849,132 @@ def test_plugin_registration_and_rigid_options_validation(cloth_grid_mesh):
             show_viewer=False,
         )
         bad_scene.add_entity(gs.morphs.Box(pos=(0.0, 0.0, 0.3), size=(0.1, 0.1, 0.1)))
-        bad_scene.add_entity(gs.morphs.Mesh(pos=(0.0, 0.0, 0.1), file=mesh_path), material=IPCCloth())
+        bad_scene.add_entity(morph=gs.morphs.Mesh(pos=(0.0, 0.0, 0.1), file=mesh_path), material=IPCCloth())
         with pytest.raises(gs.GenesisException, match=match):
             bad_scene.build()
+
+    # Explicitly requesting a non-SNH constitutive model on FEM.Elastic is rejected
+    for bad_model in ("linear", "linear_corotated"):
+        bad_scene = gs.Scene(coupler_options=IPCCouplerOptions(), show_viewer=False)
+        bad_scene.add_entity(
+            morph=gs.morphs.Box(pos=(0.0, 0.0, 0.1), size=(0.05, 0.05, 0.05)),
+            material=gs.materials.FEM.Elastic(model=bad_model),
+        )
+        with pytest.raises(gs.GenesisException, match="stable_neohookean"):
+            bad_scene.build()
+
+    # Unsupported FEM materials (e.g. FEM.Muscle) are rejected
+    muscle_scene = gs.Scene(coupler_options=IPCCouplerOptions(), show_viewer=False)
+    muscle_scene.add_entity(
+        morph=gs.morphs.Box(pos=(0.0, 0.0, 0.1), size=(0.05, 0.05, 0.05)),
+        material=gs.materials.FEM.Muscle(),
+    )
+    with pytest.raises(gs.GenesisException, match="FEM.Cloth and FEM.Elastic"):
+        muscle_scene.build()
+
+
+@qd.kernel
+def _kernel_eval_snh(
+    mu: float,
+    lam: float,
+    pos: qd.types.ndarray(),
+    rest_inv: qd.types.ndarray(),
+    out_energy: qd.types.ndarray(),
+    out_grad: qd.types.ndarray(),
+    out_hess: qd.types.ndarray(),
+):
+    for _ in range(1):
+        x0 = qd.Vector([pos[0, 0], pos[0, 1], pos[0, 2]])
+        x1 = qd.Vector([pos[1, 0], pos[1, 1], pos[1, 2]])
+        x2 = qd.Vector([pos[2, 0], pos[2, 1], pos[2, 2]])
+        x3 = qd.Vector([pos[3, 0], pos[3, 1], pos[3, 2]])
+        Dm_inv = qd.Matrix(
+            [
+                [rest_inv[0, 0], rest_inv[0, 1], rest_inv[0, 2]],
+                [rest_inv[1, 0], rest_inv[1, 1], rest_inv[1, 2]],
+                [rest_inv[2, 0], rest_inv[2, 1], rest_inv[2, 2]],
+            ],
+            dt=gs.qd_float,
+        )
+        F = func_tet_deformation_gradient(x0, x1, x2, x3, Dm_inv)
+        out_energy[0] = func_stable_neohookean_energy(F, mu, lam)
+        P = func_stable_neohookean_pk1(F, mu, lam)
+        U, V, Sp, cs, cd = func_stable_neohookean_hessian_frame(F, mu, lam, 1e-15, 12)
+        D1, D2, D3 = Dm_inv[0, :], Dm_inv[1, :], Dm_inv[2, :]
+        D0 = -(D1 + D2 + D3)
+        D_mat = qd.Matrix.cols([D0, D1, D2, D3])
+        Y_mat = V.transpose() @ D_mat
+        for k in qd.static(range(4)):
+            g = P @ D_mat[:, k]
+            for r in qd.static(range(3)):
+                out_grad[3 * k + r] = g[r]
+        for i in qd.static(range(4)):
+            for j in qd.static(range(4)):
+                K_hat = func_isotropic_frame_block(Sp, cs, cd, Y_mat[:, i], Y_mat[:, j])
+                K = U @ K_hat @ U.transpose()
+                for r in qd.static(range(3)):
+                    for c in qd.static(range(3)):
+                        out_hess[3 * i + r, 3 * j + c] = K[r, c]
+
+
+@pytest.mark.parametrize("E, nu", [(5e4, 0.0), (5e4, 0.35), (1e5, 0.45)])
+def test_stable_neohookean_derivatives(E, nu, tol):
+    X = torch.tensor(
+        ((0.0, 0.0, 0.0), (0.1, 0.02, -0.01), (0.01, 0.12, 0.03), (-0.02, 0.01, 0.09)),
+        dtype=gs.tc_float,
+        device=gs.device,
+    )
+    Dm = torch.stack((X[1] - X[0], X[2] - X[0], X[3] - X[0]), dim=-1)
+    Dm_inv = torch.linalg.inv(Dm).contiguous()
+    mu0 = E / (2.0 * (1.0 + nu))
+    lam0 = E * nu / ((1.0 + nu) * (1.0 - 2.0 * nu))
+    mu = (4.0 / 3.0) * mu0
+    lam = lam0 + (5.0 / 6.0) * mu0
+
+    def _eval(pos):
+        e = torch.zeros(1, dtype=gs.tc_float, device=gs.device)
+        g = torch.zeros(12, dtype=gs.tc_float, device=gs.device)
+        H = torch.zeros((12, 12), dtype=gs.tc_float, device=gs.device)
+        _kernel_eval_snh(mu, lam, pos, Dm_inv, e, g, H)
+        return e[0], g, H
+
+    # Rest state has zero energy and zero gradient
+    e_rest, g_rest, H_rest = _eval(X)
+    assert_allclose(e_rest, 0.0, tol=tol)
+    assert_allclose(g_rest, 0.0, tol=tol)
+    eigs_rest = torch.linalg.eigvalsh(H_rest)
+    assert eigs_rest.min() >= -1e-12 * torch.clamp(eigs_rest.max(), min=1.0)
+
+    # Moderate tensile deformation where the exact Hessian is PSD: gradient and Hessian match central finite differences
+    deform = torch.tensor(
+        ((1.02, 0.01, -0.008), (0.005, 1.015, 0.008), (-0.004, 0.006, 1.018)),
+        dtype=gs.tc_float,
+        device=gs.device,
+    )
+    x_def = (X @ deform.T).contiguous()
+    _, g_def, H_def = _eval(x_def)
+    eps = 1e-7
+    fd_g = torch.zeros(12, dtype=gs.tc_float, device=gs.device)
+    fd_H = torch.zeros((12, 12), dtype=gs.tc_float, device=gs.device)
+    for i in range(12):
+        xp, xm = x_def.clone(), x_def.clone()
+        xp[i // 3, i % 3] += eps
+        xm[i // 3, i % 3] -= eps
+        ep, gp, _ = _eval(xp)
+        em, gm, _ = _eval(xm)
+        fd_g[i] = (ep - em) / (2.0 * eps)
+        fd_H[:, i] = (gp - gm) / (2.0 * eps)
+    assert_allclose(g_def, fd_g, tol=1e-7)
+    assert_allclose(H_def, H_def.T, atol=1e-7)
+    assert_allclose(H_def, fd_H, tol=1e-5)
+    eigs_def = torch.linalg.eigvalsh(H_def)
+    assert eigs_def.min() >= -1e-12 * torch.clamp(eigs_def.max(), min=1.0)
+
+    # Inverted tetrahedron: energy and gradient remain finite and projected Hessian stays PSD
+    x_inv = X.clone()
+    x_inv[3, 2] = -0.05
+    e_inv, g_inv, H_inv = _eval(x_inv)
+    assert torch.isfinite(e_inv) and torch.isfinite(g_inv).all() and torch.isfinite(H_inv).all()
+    assert_allclose(H_inv, H_inv.T, atol=1e-7)
+    eigs_inv = torch.linalg.eigvalsh(H_inv)
+    assert eigs_inv.min() >= -1e-12 * torch.clamp(eigs_inv.max(), min=1.0)

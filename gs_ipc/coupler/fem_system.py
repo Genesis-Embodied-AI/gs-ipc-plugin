@@ -1,4 +1,4 @@
-"""Finite element method (FEM) node system owning the shell node degrees of freedom (DOFs) of the IPC coupler."""
+"""Finite element method (FEM) node system owning the shell and volumetric node DOFs of the IPC coupler."""
 
 from collections.abc import Iterator
 from typing import NamedTuple
@@ -32,6 +32,7 @@ from .contact_system import (
 )
 
 FEM_NODES = Size("fem_nodes")
+FEM_SURFACE_VERTICES = Size("fem_surface_vertices")
 
 # Internal hard-constraint pull ratio and pin tolerance fraction
 VERTEX_CONSTRAINT_STRENGTH_RATIO = 1e4
@@ -53,6 +54,31 @@ class FEMShell(NamedTuple):
     strain_limit_multiplier: float
     contact_thickness: float
     element_idx: int
+
+
+class FEMTet(NamedTuple):
+    """Rest geometry and resolved material parameters of one volumetric tetrahedral FEM entity."""
+
+    pos: np.ndarray
+    tets: np.ndarray
+    surface_tris: np.ndarray
+    v_start: int
+    rho: float
+    E: float
+    nu: float
+    contact_thickness: float
+    element_idx: int
+
+
+class FEMTetRest(NamedTuple):
+    """Host-built volumetric tetrahedral rest arrays and lumped node masses."""
+
+    tets_verts_idx: np.ndarray
+    tets_rest_inv: np.ndarray
+    tets_volume: np.ndarray
+    tets_mu: np.ndarray
+    tets_lam: np.ndarray
+    vertices_mass: np.ndarray
 
 
 class FEMShellRest(NamedTuple):
@@ -158,39 +184,128 @@ def build_fem_shell_rest(shells: list[FEMShell]) -> FEMShellRest:
     return FEMShellRest(*[np.concatenate(arrays) for arrays in zip(*shells_rest)])
 
 
-def build_fem_contact_surface(shells: list[FEMShell], options: IPCCouplerOptions) -> SurfacePrimitives:
-    """Build the contact surface primitives of the FEM shells, one contact body per shell."""
+def build_fem_tet_rest(tets_entities: list[FEMTet]) -> FEMTetRest:
+    """Compute positively oriented tetrahedron rest inverses, SNH Lame parameters, and lumped node masses."""
+    entities_rest = []
+    for entity in tets_entities:
+        pos = entity.pos
+        tets = entity.tets
+        n_tets = len(tets)
+        Dm = np.stack(
+            (pos[tets[:, 1]] - pos[tets[:, 0]], pos[tets[:, 2]] - pos[tets[:, 0]], pos[tets[:, 3]] - pos[tets[:, 0]]),
+            axis=-1,
+        )
+        dets = np.linalg.det(Dm)
+        if not (np.abs(dets) > 0.0).all():
+            gs.raise_exception("FEM tetrahedra must have a positive volume. Check the input mesh.")
+        flipped = dets < 0.0
+        if flipped.any():
+            tets = tets.copy()
+            tets[flipped] = tets[flipped][:, (0, 2, 1, 3)]
+            Dm[flipped] = Dm[flipped][:, :, (0, 2, 1)]
+            dets = np.abs(dets)
+        volumes = dets / 6.0
+        rest_inv = np.linalg.inv(Dm)
+
+        # Smith et al. (2018) Lame parameter adjustment for exact small-strain linear elasticity
+        mu0 = entity.E / (2.0 * (1.0 + entity.nu))
+        lam0 = entity.E * entity.nu / ((1.0 + entity.nu) * (1.0 - 2.0 * entity.nu))
+        mu = (4.0 / 3.0) * mu0
+        lam = lam0 + (5.0 / 6.0) * mu0
+
+        vertices_mass = np.zeros(len(pos), dtype=gs.np_float)
+        np.add.at(vertices_mass, tets, (entity.rho * volumes / 4.0)[:, None])
+        entities_rest.append(
+            FEMTetRest(
+                tets_verts_idx=tets + entity.v_start,
+                tets_rest_inv=rest_inv,
+                tets_volume=volumes,
+                tets_mu=np.full(n_tets, mu, dtype=gs.np_float),
+                tets_lam=np.full(n_tets, lam, dtype=gs.np_float),
+                vertices_mass=vertices_mass,
+            )
+        )
+    return FEMTetRest(*[np.concatenate(arrays) for arrays in zip(*entities_rest)])
+
+
+def build_fem_contact_surface(
+    shells: list[FEMShell], tets: list[FEMTet], options: IPCCouplerOptions
+) -> tuple[SurfacePrimitives, np.ndarray]:
+    """Build compact contact surface primitives and surface-to-node index map for FEM shells and solids."""
     d_hat = options.d_hat
-    shells_primitives = []
-    for i_body, shell in enumerate(shells):
+    primitives = []
+    node_indices = []
+    contact_v_offset = 0
+    body_idx = 0
+    for shell in shells:
         n_vertices = len(shell.pos)
         areas, edges_verts_idx, edges_area_weight, edges_rest_length_sq, vertices_area_weight = surface_area_weights(
             shell.pos, shell.tris
         )
-        tag = 0 if options.enable_self_collision else (2 + i_body)
-        shells_primitives.append(
+        tag = 0 if options.enable_self_collision else (2 + body_idx)
+        primitives.append(
             SurfacePrimitives(
                 vertices_thickness=np.full(n_vertices, shell.contact_thickness, dtype=gs.np_float),
                 vertices_d_hat=np.full(n_vertices, d_hat, dtype=gs.np_float),
                 vertices_area_weight=vertices_area_weight,
                 vertices_element_idx=np.full(n_vertices, shell.element_idx, dtype=gs.np_int),
-                vertices_body_idx=np.full(n_vertices, i_body, dtype=gs.np_int),
+                vertices_body_idx=np.full(n_vertices, body_idx, dtype=gs.np_int),
                 vertices_tag=np.full(n_vertices, tag, dtype=gs.np_int),
-                edges_verts_idx=edges_verts_idx + shell.v_start,
+                edges_verts_idx=edges_verts_idx + contact_v_offset,
                 edges_area_weight=edges_area_weight,
                 edges_rest_length_sq=edges_rest_length_sq,
-                triangles_verts_idx=shell.tris + shell.v_start,
+                triangles_verts_idx=shell.tris + contact_v_offset,
                 triangles_area_weight=areas,
                 triangles_is_shell=np.ones(len(shell.tris), dtype=bool),
             )
         )
-    return SurfacePrimitives(*[np.concatenate(arrays) for arrays in zip(*shells_primitives)])
+        node_indices.append(shell.v_start + np.arange(n_vertices, dtype=gs.np_int))
+        contact_v_offset += n_vertices
+        body_idx += 1
+
+    for tet in tets:
+        surf_tris = tet.surface_tris
+        unique_verts, inv = np.unique(surf_tris, return_inverse=True)
+        local_tris = inv.reshape((-1, 3))
+        surf_pos = tet.pos[unique_verts]
+        areas, edges_verts_idx, edges_area_weight, edges_rest_length_sq, vertices_area_weight = surface_area_weights(
+            surf_pos, local_tris
+        )
+        if not (areas > 0.0).all():
+            gs.raise_exception("FEM surface triangles must have a positive area. Check the input mesh.")
+        n_surf_verts = len(unique_verts)
+        tag = 0 if options.enable_self_collision else (2 + body_idx)
+        primitives.append(
+            SurfacePrimitives(
+                vertices_thickness=np.full(n_surf_verts, tet.contact_thickness, dtype=gs.np_float),
+                vertices_d_hat=np.full(n_surf_verts, d_hat, dtype=gs.np_float),
+                vertices_area_weight=vertices_area_weight,
+                vertices_element_idx=np.full(n_surf_verts, tet.element_idx, dtype=gs.np_int),
+                vertices_body_idx=np.full(n_surf_verts, body_idx, dtype=gs.np_int),
+                vertices_tag=np.full(n_surf_verts, tag, dtype=gs.np_int),
+                edges_verts_idx=edges_verts_idx + contact_v_offset,
+                edges_area_weight=edges_area_weight,
+                edges_rest_length_sq=edges_rest_length_sq,
+                triangles_verts_idx=local_tris + contact_v_offset,
+                triangles_area_weight=areas,
+                triangles_is_shell=np.zeros(len(local_tris), dtype=bool),
+            )
+        )
+        node_indices.append(tet.v_start + unique_verts.astype(gs.np_int))
+        contact_v_offset += n_surf_verts
+        body_idx += 1
+
+    return (
+        SurfacePrimitives(*[np.concatenate(arrays) for arrays in zip(*primitives)]),
+        np.concatenate(node_indices),
+    )
 
 
 class FEMNodesInfo(Data, kind=DataKind.CONSTANT):
-    """Lumped node masses and scalar constants of the FEM nodes."""
+    """Lumped node masses, contact surface node map, and scalar constants of the FEM nodes."""
 
     mass: qd.Tensor = field(float, shape=(FEM_NODES,))
+    surface_node_idx: qd.Tensor = field(int, shape=(FEM_SURFACE_VERTICES,))
     substep_dt: qd.Tensor = field(float, shape=())
     constraint_strength_ratio: qd.Tensor = field(float, shape=())
     constraint_pin_dist: qd.Tensor = field(float, shape=())
@@ -210,18 +325,20 @@ class FEMNodesState(Data, kind=DataKind.SCRATCH, shape=(FEM_NODES, ENVS)):
 
 @qd.func
 def _func_fem_publish_vertex(
-    i_v: int,
+    i_sv: int,
     i_b: int,
     fem_state: FEMState,
     nodes_state: FEMNodesState,
+    nodes_info: FEMNodesInfo,
     contact_state: ContactState,
 ):
-    """Publish one FEM node position into the contact surface."""
+    """Publish one FEM contact surface vertex position into the contact surface."""
+    i_v = nodes_info.surface_node_idx[i_sv]
     x = fem_state.vertices.pos[i_v, i_b]
-    contact_state.vertices.pos[i_v, i_b] = x
-    contact_state.vertices.pos_lagged[i_v, i_b] = x
-    contact_state.vertices.displacement[i_v, i_b] = qd.Vector.zero(gs.qd_float, 3)
-    contact_state.vertices.is_fixed[i_v, i_b] = nodes_state.is_fixed[i_v, i_b]
+    contact_state.vertices.pos[i_sv, i_b] = x
+    contact_state.vertices.pos_lagged[i_sv, i_b] = x
+    contact_state.vertices.displacement[i_sv, i_b] = qd.Vector.zero(gs.qd_float, 3)
+    contact_state.vertices.is_fixed[i_sv, i_b] = nodes_state.is_fixed[i_v, i_b]
 
 
 @qd.data_oriented
@@ -290,6 +407,7 @@ class FEMSystem:
         substep_dt: float,
         fem_solver: FEMSolver,
         nodes_mass: np.ndarray,
+        surface_node_idx: np.ndarray,
         links_state: LinksState,
         contact_state: ContactState,
         options: IPCCouplerOptions,
@@ -304,7 +422,7 @@ class FEMSystem:
         self.partition_idx = -1
 
         self.nodes_info = FEMNodesInfo(
-            sizes={FEM_NODES: fem_solver.n_vertices},
+            sizes={FEM_NODES: fem_solver.n_vertices, FEM_SURFACE_VERTICES: len(surface_node_idx)},
             values={
                 "substep_dt": substep_dt,
                 "constraint_strength_ratio": VERTEX_CONSTRAINT_STRENGTH_RATIO,
@@ -313,6 +431,7 @@ class FEMSystem:
         )
         self.nodes_state = FEMNodesState(sizes={FEM_NODES: fem_solver.n_vertices, ENVS: n_envs})
         self.nodes_info.mass.from_numpy(nodes_mass.astype(gs.np_float, copy=False))
+        self.nodes_info.surface_node_idx.from_numpy(surface_node_idx.astype(gs.np_int, copy=False))
 
     def build(
         self,
@@ -326,8 +445,8 @@ class FEMSystem:
         predict_handlers.add(self)
         kinematic_map_handlers.add(self)
         self.segment_config = DofSegmentConfig(segment_idx=stages.dofs.add(self))
-        n_vertices = self._fem_state.vertices.pos.shape[0]
-        self.partition_idx = contact_system.add_vertex_partition(n_vertices, is_screw_path=False)
+        n_surface_vertices = self.nodes_info.surface_node_idx.shape[0]
+        self.partition_idx = contact_system.add_vertex_partition(n_surface_vertices, is_screw_path=False)
         contact_system.add_gradient_route(FEMGradientRoute(GradientRouteConfig(partition_idx=self.partition_idx)))
         block_route_config = BlockRouteConfig(partition_a_idx=self.partition_idx, partition_b_idx=self.partition_idx)
         contact_system.add_block_route(FEMBlockRoute(block_route_config))
@@ -372,26 +491,32 @@ class FEMSystem:
 
     @qd.func(requires_top_level=True)
     def func_forward_vertices(self):
-        """Publish current node positions to `contact_state.vertices`."""
-        for i_v, i_b in qd.ndrange(*self._fem_state.vertices.pos.shape):
+        """Publish current surface node positions to `contact_state.vertices`."""
+        n_surface_vertices = self.nodes_info.surface_node_idx.shape[0]
+        n_envs = self._fem_state.vertices.pos.shape[1]
+        for i_sv, i_b in qd.ndrange(n_surface_vertices, n_envs):
             _func_fem_publish_vertex(
-                i_v,
+                i_sv,
                 i_b,
                 self._fem_state,
                 self.nodes_state,
+                self.nodes_info,
                 self._contact_state,
             )
 
     @qd.func(requires_top_level=True)
     def func_reset_and_forward_vertices(self, envs_mask: qd.Tensor):
-        """Publish current node positions after an external geometry write or reset."""
-        for i_v, i_b in qd.ndrange(*self._fem_state.vertices.pos.shape):
+        """Publish current surface node positions after an external geometry write or reset."""
+        n_surface_vertices = self.nodes_info.surface_node_idx.shape[0]
+        n_envs = self._fem_state.vertices.pos.shape[1]
+        for i_sv, i_b in qd.ndrange(n_surface_vertices, n_envs):
             if envs_mask[i_b]:
                 _func_fem_publish_vertex(
-                    i_v,
+                    i_sv,
                     i_b,
                     self._fem_state,
                     self.nodes_state,
+                    self.nodes_info,
                     self._contact_state,
                 )
 
@@ -404,17 +529,20 @@ class FEMSystem:
 
     @qd.func(requires_top_level=True)
     def func_init_solve(self, envs: NewtonEnvsState):
-        """Publish start-of-solve node positions into the contact surface."""
-        for i_v, i_b in qd.ndrange(*self._fem_state.vertices.pos.shape):
-            x = self._fem_state.vertices.pos_next[i_v, i_b]
-            self._contact_state.vertices.pos[i_v, i_b] = x
-            self._contact_state.vertices.pos_lagged[i_v, i_b] = self._fem_state.vertices.pos[i_v, i_b]
-            self._contact_state.vertices.is_fixed[i_v, i_b] = self.nodes_state.is_fixed[i_v, i_b]
+        """Publish start-of-solve surface node positions into the contact surface."""
+        n_surface_vertices = self.nodes_info.surface_node_idx.shape[0]
+        n_envs = self._fem_state.vertices.pos.shape[1]
+        for i_sv, i_b in qd.ndrange(n_surface_vertices, n_envs):
+            i_v = self.nodes_info.surface_node_idx[i_sv]
+            self._contact_state.vertices.pos[i_sv, i_b] = self._fem_state.vertices.pos_next[i_v, i_b]
+            self._contact_state.vertices.pos_lagged[i_sv, i_b] = self._fem_state.vertices.pos[i_v, i_b]
+            self._contact_state.vertices.is_fixed[i_sv, i_b] = self.nodes_state.is_fixed[i_v, i_b]
 
     @qd.func(requires_top_level=True)
     def func_derive_solve_scope(self, newton_rows: NewtonRowsState, envs: NewtonEnvsState):
         """Pin the kinematic nodes that reached their target and publish the rows of every node."""
         n_vertices = self._fem_state.vertices.pos.shape[0]
+        n_surface_vertices = self.nodes_info.surface_node_idx.shape[0]
         n_envs = self._fem_state.vertices.pos.shape[1]
         for i_v, i_b in qd.ndrange(n_vertices, n_envs):
             dof_start = newton_rows.segments_start[qd.static(self.segment_config.segment_idx)]
@@ -423,16 +551,20 @@ class FEMSystem:
                 pos_error = self._fem_state.vertices.pos_next[i_v, i_b] - self.nodes_state.target_pos[i_v, i_b]
                 if pos_error.norm_sqr() < pin_dist * pin_dist:
                     self.nodes_state.is_fixed[i_v, i_b] = True
-                    self._contact_state.vertices.is_fixed[i_v, i_b] = True
             i_dof = dof_start + 3 * (i_b * n_vertices + i_v)
-            self._contact_state.vertices.dof_idx[i_v, i_b] = i_dof
             for k in qd.static(range(3)):
                 newton_rows.dofs_env_idx[i_dof + k] = i_b
+        for i_sv, i_b in qd.ndrange(n_surface_vertices, n_envs):
+            dof_start = newton_rows.segments_start[qd.static(self.segment_config.segment_idx)]
+            i_v = self.nodes_info.surface_node_idx[i_sv]
+            self._contact_state.vertices.is_fixed[i_sv, i_b] = self.nodes_state.is_fixed[i_v, i_b]
+            self._contact_state.vertices.dof_idx[i_sv, i_b] = dof_start + 3 * (i_b * n_vertices + i_v)
 
     @qd.func(requires_top_level=True)
     def func_retrieve_solution(self, newton_rows: NewtonRowsState, envs: NewtonEnvsState):
         """Record node Newton directions from `newton_rows.solution` and update `max_displacement`."""
         n_vertices = self._fem_state.vertices.pos.shape[0]
+        n_surface_vertices = self.nodes_info.surface_node_idx.shape[0]
         n_envs = self._fem_state.vertices.pos.shape[1]
         for i_v, i_b in qd.ndrange(n_vertices, n_envs):
             if envs.is_active[i_b]:
@@ -444,26 +576,39 @@ class FEMSystem:
                 x = self._fem_state.vertices.pos_next[i_v, i_b]
                 self.nodes_state.pos_start[i_v, i_b] = x
                 self.nodes_state.displacement[i_v, i_b] = displacement
-                self._contact_state.vertices.displacement[i_v, i_b] = displacement
                 qd.atomic_max(envs.max_displacement[i_b], qd.max(qd.abs(displacement).max(), 0.0))
+        for i_sv, i_b in qd.ndrange(n_surface_vertices, n_envs):
+            if envs.is_active[i_b]:
+                i_v = self.nodes_info.surface_node_idx[i_sv]
+                self._contact_state.vertices.displacement[i_sv, i_b] = self.nodes_state.displacement[i_v, i_b]
 
     @qd.func(requires_top_level=True)
     def func_scale_direction(self, envs_mask: qd.Tensor, scale: qd.Tensor):
         """Scale node Newton directions and contact sweeps by per-env `scale`."""
+        n_surface_vertices = self.nodes_info.surface_node_idx.shape[0]
+        n_envs = self._fem_state.vertices.pos.shape[1]
         for i_v, i_b in qd.ndrange(*self._fem_state.vertices.pos.shape):
             if envs_mask[i_b]:
-                displacement = scale[i_b] * self.nodes_state.displacement[i_v, i_b]
-                self.nodes_state.displacement[i_v, i_b] = displacement
-                self._contact_state.vertices.displacement[i_v, i_b] = displacement
+                self.nodes_state.displacement[i_v, i_b] = scale[i_b] * self.nodes_state.displacement[i_v, i_b]
+        for i_sv, i_b in qd.ndrange(n_surface_vertices, n_envs):
+            if envs_mask[i_b]:
+                i_v = self.nodes_info.surface_node_idx[i_sv]
+                self._contact_state.vertices.displacement[i_sv, i_b] = self.nodes_state.displacement[i_v, i_b]
 
     @qd.func(requires_top_level=True)
     def func_step_forward(self, envs_mask: qd.Tensor, alpha: qd.Tensor, errno: qd.Tensor):
         """Advance node trial positions by `alpha[i_b]` along the Newton direction."""
+        n_surface_vertices = self.nodes_info.surface_node_idx.shape[0]
+        n_envs = self._fem_state.vertices.pos.shape[1]
         for i_v, i_b in qd.ndrange(*self._fem_state.vertices.pos.shape):
             if envs_mask[i_b]:
-                x = self.nodes_state.pos_start[i_v, i_b] + alpha[i_b] * self.nodes_state.displacement[i_v, i_b]
-                self._fem_state.vertices.pos_next[i_v, i_b] = x
-                self._contact_state.vertices.pos[i_v, i_b] = x
+                self._fem_state.vertices.pos_next[i_v, i_b] = (
+                    self.nodes_state.pos_start[i_v, i_b] + alpha[i_b] * self.nodes_state.displacement[i_v, i_b]
+                )
+        for i_sv, i_b in qd.ndrange(n_surface_vertices, n_envs):
+            if envs_mask[i_b]:
+                i_v = self.nodes_info.surface_node_idx[i_sv]
+                self._contact_state.vertices.pos[i_sv, i_b] = self._fem_state.vertices.pos_next[i_v, i_b]
 
     @qd.func(requires_top_level=True)
     def func_commit_solve(self, envs: NewtonEnvsState, errno: qd.Tensor):

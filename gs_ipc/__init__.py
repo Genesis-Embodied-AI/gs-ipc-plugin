@@ -1,6 +1,6 @@
 from .contact import Adhesion, ContactElement, ContactPair, ContactRow, ContactTabular
 from .coupler import IPCCoupler
-from .materials import IPCCloth, IPCRigid
+from .materials import IPCCloth, IPCElastic, IPCRigid
 from .options import IPCCouplerOptions
 
 __all__ = [
@@ -10,6 +10,7 @@ __all__ = [
     "ContactRow",
     "ContactTabular",
     "IPCCloth",
+    "IPCElastic",
     "IPCRigid",
     "IPCCoupler",
     "IPCCouplerOptions",

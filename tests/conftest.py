@@ -1,7 +1,7 @@
 import xml.etree.ElementTree as ET
 
-import numpy as np
 import pytest
+import torch
 
 import genesis as gs
 
@@ -52,7 +52,7 @@ def initialize_genesis(request, backend, precision):
 
 @pytest.fixture
 def tol():
-    return TOL_DOUBLE if gs.np_float == np.float64 else TOL_SINGLE
+    return TOL_DOUBLE if gs.tc_float == torch.float64 else TOL_SINGLE
 
 
 @pytest.fixture

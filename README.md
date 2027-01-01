@@ -1,9 +1,9 @@
 # Genesis IPC Plugin (`gs-ipc-plugin`)
 
 Standalone Incremental Potential Contact (IPC) coupler plugin for
-[Genesis World](https://github.com/Genesis-Embodied-AI/genesis-world), providing penetration-free batched cloth
-simulation, two-way rigid and articulated robot coupling, and releasable cohesive contact (RCC) adhesion on upstream
-Quadrants without requiring `libuipc` or modifying the core engine.
+[Genesis World](https://github.com/Genesis-Embodied-AI/genesis-world), providing penetration-free batched cloth and
+volumetric tetrahedral FEM simulation, two-way rigid and articulated robot coupling, and releasable cohesive contact
+(RCC) adhesion on Quadrants.
 
 - **Replaces:** the scene coupler (`coupler_options`)
 - **Genesis World:** `>=1.8.0` (post-[#4262](https://github.com/Genesis-Embodied-AI/genesis-world/pull/4262))
@@ -16,6 +16,8 @@ Quadrants without requiring `libuipc` or modifying the core engine.
   radix sort / prefix sum.
 - **Thin shell cloth (`IPCCloth`):** Baraff-Witkin membrane stretch and shear with cubic strain limiting, plus
   quadratic or dihedral-angle hinge bending.
+- **Volumetric tetrahedral FEM (`IPCElastic` / `gs.materials.FEM.Elastic`):** Stable Neo-Hookean 3D elasticity with
+  analytic SVD-frame PSD Hessian projection and compact boundary surface contact mapping.
 - **Two-way rigid & articulated robot coupling:** massless SE(3) contact proxies, KKT tangent maps, screw-motion CCD,
   and joint preconditioning with `RigidSolver`'s island Cholesky factorization via `RIGID_STAGE.CONSTRAINT_SOLVE`.
 - **Releasable cohesive contact (RCC) adhesion (`ContactTabular`, `Adhesion`):** per-material-pair friction,
@@ -69,7 +71,7 @@ box = scene.add_entity(
 
 ```bash
 pytest                  # CPU, 64-bit precision
-pytest --backend gpu    # CUDA GPU, 64-bit precision
+pytest --backend gpu    # GPU (CUDA / AMDGPU), 64-bit precision
 pytest --vis            # with the interactive viewer
 
 python examples/tape_peel.py --vis
@@ -79,10 +81,9 @@ python examples/tape_single_sided.py --vis
 
 ## Limitations
 
-- Requires double precision (`gs.init(precision="64")`); CPU and CUDA backends are supported (Apple Metal does not
-  support fp64).
+- Requires double precision (`gs.init(precision="64")`); CPU, CUDA, and AMDGPU backends are supported (Apple Metal does
+  not support fp64).
 - Not differentiable (`is_differentiable = False`).
-- Supports `FEM.Cloth` / `IPCCloth` shell entities only (no volumetric tetrahedral FEM entities).
 - Moving rigid coupling requires `RigidOptions` with `constraint_solver=gs.constraint_solver.Newton`,
   `friction_cone=gs.friction_cone.pyramidal`, `use_hibernation=False`, `noslip_iterations=0`, and
   `integrator != gs.integrator.implicitfast` (all of which match Genesis World's defaults).

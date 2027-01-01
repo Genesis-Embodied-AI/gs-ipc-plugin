@@ -1,4 +1,4 @@
-"""Cloth and rigid materials for the Incremental Potential Contact (IPC) coupler."""
+"""Cloth, volumetric elastic, and rigid materials for the Incremental Potential Contact (IPC) coupler."""
 
 import math
 from typing import Annotated, Literal
@@ -6,6 +6,7 @@ from typing import Annotated, Literal
 import quadrants as qd
 
 import genesis as gs
+import genesis.utils.geom as gu
 from genesis.engine.materials.base import EntityOnly
 from genesis.typing import NonNegativeFloat, PositiveFloat
 
@@ -62,6 +63,41 @@ class IPCCloth(gs.materials.FEM.Cloth):
     bending_E: NonNegativeFloat | None = None
     contact_thickness: NonNegativeFloat | None = None
     friction_mu: NonNegativeFloat = 0.05
+    contact_element: ContactElement | None = None
+
+
+class IPCElastic(gs.materials.FEM.Elastic):
+    """
+    Volumetric tetrahedral elastic material for the Incremental Potential Contact (IPC) coupler.
+
+    Extends ``gs.materials.FEM.Elastic`` with the Stable Neo-Hookean constitutive model, independent contact
+    thickness, and ``ContactTabular`` element binding.
+
+    Parameters
+    ----------
+    E : float, optional
+        Young's modulus (Pa). Defaults to 1e6.
+    nu : float, optional
+        Poisson's ratio. Defaults to 0.2.
+    rho : float, optional
+        Material density (kg/m^3). Defaults to 1000.
+    friction_mu : float, optional
+        Friction coefficient of contacts. Defaults to 0.1.
+    model : str, optional
+        Constitutive model. Only ``"stable_neohookean"`` is supported by ``IPCCoupler``. Defaults to
+        ``"stable_neohookean"``.
+    contact_resistance : float | None, optional
+        Contact stiffness override (Pa). If None, uses the coupler default. Defaults to None.
+    contact_thickness : float, optional
+        Minimum contact gap maintained between the solid boundary and other surfaces (m). Defaults to 0.0.
+    contact_element : ContactElement | None, optional
+        The contact element of the entities of this material in ``IPCCouplerOptions.contact_tabular``, which
+        sets their friction, contact stiffness and adhesion against every other element. If None, the default element
+        of the tabular. Defaults to None.
+    """
+
+    model: Literal["stable_neohookean"] = "stable_neohookean"
+    contact_thickness: NonNegativeFloat = 0.0
     contact_element: ContactElement | None = None
 
 
@@ -451,3 +487,124 @@ def func_dihedral_bending_gradient_hessian(
                 3 * i_src : 3 * i_src + 3, 3 * j_src : 3 * j_src + 3
             ]
     return gradient_out, hessian_out
+
+
+# ------------------------------------------------------------------------------------
+# ----------------------------- volumetric elasticity --------------------------------
+# ------------------------------------------------------------------------------------
+
+# The deformation gradient F of a tetrahedron maps its rest edges to world edges,
+# F = [x1 - x0, x2 - x0, x3 - x0] Dm^-1, with det(Dm) > 0. The Stable Neo-Hookean model
+# (Smith et al. 2018) uses Lame parameters adjusted to (mu = 4/3 mu_0, lam = lam_0 + 5/6 mu_0)
+# so its small-strain linearization matches linear elasticity with (mu_0, lam_0).
+
+
+@qd.func
+def func_tet_deformation_gradient(
+    x0: qd.types.vector(3),
+    x1: qd.types.vector(3),
+    x2: qd.types.vector(3),
+    x3: qd.types.vector(3),
+    rest_inv: qd.types.matrix(3, 3),
+):
+    """Compute the 3x3 deformation gradient of a tetrahedron from its vertices and rest inverse."""
+    return qd.Matrix.cols([x1 - x0, x2 - x0, x3 - x0]) @ rest_inv
+
+
+@qd.func
+def func_stable_neohookean_energy(F: qd.types.matrix(3, 3), mu: float, lam: float) -> float:
+    """
+    Compute the Stable Neo-Hookean energy density (Smith et al. 2018), shifted to vanish at rest (F = I).
+
+    'mu' and 'lam' are the adjusted Lame parameters (mu = 4/3 mu_0, lam = lam_0 + 5/6 mu_0).
+    """
+    alpha = 1.0 + 0.75 * mu / lam
+    Ic = F.norm_sqr()
+    J = F.determinant()
+    psi_0 = -0.5 * mu * qd.log(4.0) + 0.5 * lam * (1.0 - alpha) * (1.0 - alpha)
+    return 0.5 * mu * (Ic - 3.0) - 0.5 * mu * qd.log(Ic + 1.0) + 0.5 * lam * (J - alpha) * (J - alpha) - psi_0
+
+
+@qd.func
+def func_stable_neohookean_pk1(F: qd.types.matrix(3, 3), mu: float, lam: float):
+    """Compute the first Piola-Kirchhoff stress tensor of the Stable Neo-Hookean energy density."""
+    alpha = 1.0 + 0.75 * mu / lam
+    Ic = F.norm_sqr()
+    J = F.determinant()
+    cof = qd.Matrix.cols([F[:, 1].cross(F[:, 2]), F[:, 2].cross(F[:, 0]), F[:, 0].cross(F[:, 1])])
+    return mu * (1.0 - 1.0 / (Ic + 1.0)) * F + lam * (J - alpha) * cof
+
+
+@qd.func
+def func_stable_neohookean_hessian_frame(
+    F: qd.types.matrix(3, 3),
+    mu: float,
+    lam: float,
+    eigen_tolerance: float,
+    max_sweeps: int,
+):
+    """
+    Compute the SVD-frame factors of the positive semi-definite Stable Neo-Hookean Hessian (Smith et al. 2019).
+
+    Returns `(U, V, Sp, cs, cd)`: proper rotations `U, V` from `F = U S V^T`, the PSD-projected 3x3 stretching block
+    `Sp`, and the PSD-projected twist/flip off-diagonal coefficients `(cs, cd)` for each axis pair.
+    """
+    U, S, V = gu.qd_svd(F)
+    s0, s1, s2 = S[0, 0], S[1, 1], S[2, 2]
+    s = qd.Vector([s0, s1, s2])
+    Ic = s.norm_sqr()
+    J = s0 * s1 * s2
+    alpha = 1.0 + 0.75 * mu / lam
+    c1 = mu * (1.0 - 1.0 / (Ic + 1.0))
+    c2 = 2.0 * mu / ((Ic + 1.0) * (Ic + 1.0))
+    cJ = lam * (J - alpha)
+    j_grad = qd.Vector([s1 * s2, s2 * s0, s0 * s1])
+
+    A = (
+        c1 * qd.Matrix.identity(gs.qd_float, 3)
+        + c2 * s.outer_product(s)
+        + lam * j_grad.outer_product(j_grad)
+        + cJ * qd.Matrix([[0.0, s2, s1], [s2, 0.0, s0], [s1, s0, 0.0]], dt=gs.qd_float)
+    )
+    Sp = gu.qd_project_psd(A, 3, 0.0, eigen_tolerance, max_sweeps)
+
+    cs = qd.Vector.zero(gs.qd_float, 3)
+    cd = qd.Vector.zero(gs.qd_float, 3)
+    for k in qd.static(range(3)):
+        sk = s[k]
+        lam_twist = qd.max(c1 + cJ * sk, 0.0)
+        lam_flip = qd.max(c1 - cJ * sk, 0.0)
+        cs[k] = 0.5 * (lam_flip + lam_twist)
+        cd[k] = 0.5 * (lam_flip - lam_twist)
+    return U, V, Sp, cs, cd
+
+
+@qd.func
+def func_isotropic_frame_block(
+    Sp: qd.types.matrix(3, 3),
+    cs: qd.types.vector(3),
+    cd: qd.types.vector(3),
+    y_a: qd.types.vector(3),
+    y_b: qd.types.vector(3),
+):
+    """Assemble one 3x3 SVD-frame Hessian block K_hat_ab for isotropic elasticity from `(Sp, cs, cd)` and `y_a, y_b`."""
+    return qd.Matrix(
+        [
+            [
+                Sp[0, 0] * y_a[0] * y_b[0] + cs[2] * y_a[1] * y_b[1] + cs[1] * y_a[2] * y_b[2],
+                Sp[0, 1] * y_a[0] * y_b[1] + cd[2] * y_a[1] * y_b[0],
+                Sp[0, 2] * y_a[0] * y_b[2] + cd[1] * y_a[2] * y_b[0],
+            ],
+            [
+                Sp[1, 0] * y_a[1] * y_b[0] + cd[2] * y_a[0] * y_b[1],
+                Sp[1, 1] * y_a[1] * y_b[1] + cs[2] * y_a[0] * y_b[0] + cs[0] * y_a[2] * y_b[2],
+                Sp[1, 2] * y_a[1] * y_b[2] + cd[0] * y_a[2] * y_b[1],
+            ],
+            [
+                Sp[2, 0] * y_a[2] * y_b[0] + cd[1] * y_a[0] * y_b[2],
+                Sp[2, 1] * y_a[2] * y_b[1] + cd[0] * y_a[1] * y_b[2],
+                Sp[2, 2] * y_a[2] * y_b[2] + cs[1] * y_a[0] * y_b[0] + cs[0] * y_a[1] * y_b[1],
+            ],
+        ],
+        dt=gs.qd_float,
+    )

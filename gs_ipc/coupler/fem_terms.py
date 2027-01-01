@@ -1,4 +1,4 @@
-"""Energy terms of the finite element method (FEM) shell nodes: inertia, membrane, and bending."""
+"""Energy terms of the finite element method (FEM) nodes: inertia, membrane, bending, and volumetric elasticity."""
 
 from collections.abc import Iterator
 
@@ -13,8 +13,13 @@ from gs_ipc.materials import (
     func_dihedral_angle,
     func_dihedral_bending_energy,
     func_dihedral_bending_gradient_hessian,
+    func_isotropic_frame_block,
     func_quadratic_bending_energy,
     func_quadratic_bending_gradient_hessian,
+    func_stable_neohookean_energy,
+    func_stable_neohookean_hessian_frame,
+    func_stable_neohookean_pk1,
+    func_tet_deformation_gradient,
     func_triangle_deformation_gradient,
     func_triangle_gradient_hessian,
 )
@@ -29,11 +34,12 @@ from gs_ipc.numerics.newton_rows import (
 from genesis.engine.solvers.fem_solver import FEMState
 from genesis.utils.data import ConfigItem, Data, DataItem, DataKind, Size, field, iter_data
 
-from .fem_system import FEMNodesInfo, FEMNodesState, FEMShellRest
+from .fem_system import FEMNodesInfo, FEMNodesState, FEMShellRest, FEMTetRest
 
 MEMBRANE_TRIANGLES = Size("membrane_triangles")
 QUADRATIC_HINGES = Size("quadratic_hinges")
 DIHEDRAL_HINGES = Size("dihedral_hinges")
+TETRAHEDRA = Size("tetrahedra")
 
 
 class MembraneTrianglesInfo(Data, kind=DataKind.CONSTANT, shape=(MEMBRANE_TRIANGLES,)):
@@ -62,6 +68,18 @@ class DihedralHingesInfo(Data, kind=DataKind.CONSTANT, shape=(DIHEDRAL_HINGES,))
     rest_angle: qd.Tensor = field(float)
     weight: qd.Tensor = field(float)
     stiffness: qd.Tensor = field(float)
+
+
+class TetrahedraInfo(Data, kind=DataKind.CONSTANT):
+    """Rest geometry, Stable Neo-Hookean Lame parameters, and PSD projection constants of volumetric tetrahedra."""
+
+    verts_idx: qd.Tensor = field((int, 4), shape=(TETRAHEDRA,))
+    rest_inv: qd.Tensor = field((float, (3, 3)), shape=(TETRAHEDRA,))
+    volume: qd.Tensor = field(float, shape=(TETRAHEDRA,))
+    mu: qd.Tensor = field(float, shape=(TETRAHEDRA,))
+    lam: qd.Tensor = field(float, shape=(TETRAHEDRA,))
+    projection_eigen_tolerance: qd.Tensor = field(float, shape=())
+    projection_max_sweeps: qd.Tensor = field(int, shape=())
 
 
 def _upload(uploads) -> None:
@@ -520,5 +538,145 @@ class DihedralBending:
                         self.hinges_info.rest_angle[i_h],
                         self.hinges_info.weight[i_h],
                         self.hinges_info.stiffness[i_h],
+                    )
+            func_add_by_key(i_b_key, energy, energies)
+
+
+@qd.data_oriented
+class StableNeoHookean3D:
+    """Stable Neo-Hookean volumetric elastic energy of tetrahedral elements."""
+
+    def __init__(
+        self,
+        segment_config: DofSegmentConfig,
+        rest: FEMTetRest,
+        fem_state: FEMState,
+        nodes_state: FEMNodesState,
+        nodes_info: FEMNodesInfo,
+    ) -> None:
+        self._segment_config = segment_config
+        self._fem_state = fem_state
+        self._nodes_state = nodes_state
+        self._nodes_info = nodes_info
+        self.tets_info = TetrahedraInfo(
+            sizes={TETRAHEDRA: len(rest.tets_verts_idx)},
+            values={
+                "projection_eigen_tolerance": 1e-15,
+                "projection_max_sweeps": 12,
+            },
+        )
+        _upload(
+            [
+                (self.tets_info.verts_idx, rest.tets_verts_idx),
+                (self.tets_info.rest_inv, rest.tets_rest_inv),
+                (self.tets_info.volume, rest.tets_volume),
+                (self.tets_info.mu, rest.tets_mu),
+                (self.tets_info.lam, rest.tets_lam),
+            ]
+        )
+
+    def build(self, stages: NewtonStages, rest: FEMTetRest) -> None:
+        """Register the volumetric elasticity assembly and energy into the Newton stages."""
+        block_pairs = _stencil_static_blocks(rest.tets_verts_idx)
+        stages.assembles.add(self, self._segment_config.segment_idx, block_pairs)
+        stages.energies.add(self)
+
+    def iter_fixed_data(self) -> Iterator[DataItem | ConfigItem]:
+        """Yield fixed-size Data structs owned by the term (freed by Simulator.destroy)."""
+        yield from iter_data(self, "tets_info")
+
+    @qd.func
+    def func_count_positions(self) -> int:
+        """Return the number of static positions of the tetrahedra per environment (10 per tetrahedron)."""
+        TET_PAIRS = qd.static(10)
+        return TET_PAIRS * self.tets_info.verts_idx.shape[0]
+
+    @qd.func(requires_top_level=True)
+    def func_assemble(
+        self, position_start: int, newton_rows: NewtonRowsState, static_bin: NewtonStaticBin, envs: NewtonEnvsState
+    ):
+        """Assemble Stable Neo-Hookean tetrahedral gradients and factored PSD Hessian blocks."""
+        TET_PAIRS = qd.static(10)
+        n_tets = self.tets_info.verts_idx.shape[0]
+        n_envs = self._fem_state.vertices.pos.shape[1]
+        n_vertices = self._nodes_state.is_fixed.shape[0]
+        for i_t, i_b in qd.ndrange(n_tets, n_envs):
+            dt = self._nodes_info.substep_dt[None]
+            dof_start = newton_rows.segments_start[qd.static(self._segment_config.segment_idx)]
+            verts_idx = self.tets_info.verts_idx[i_t]
+            i_v0, i_v1, i_v2, i_v3 = verts_idx[0], verts_idx[1], verts_idx[2], verts_idx[3]
+            rest_inv = self.tets_info.rest_inv[i_t]
+            F = func_tet_deformation_gradient(
+                self._fem_state.vertices.pos_next[i_v0, i_b],
+                self._fem_state.vertices.pos_next[i_v1, i_b],
+                self._fem_state.vertices.pos_next[i_v2, i_b],
+                self._fem_state.vertices.pos_next[i_v3, i_b],
+                rest_inv,
+            )
+            mu = self.tets_info.mu[i_t]
+            lam = self.tets_info.lam[i_t]
+            P = func_stable_neohookean_pk1(F, mu, lam)
+            U, V, Sp, cs, cd = func_stable_neohookean_hessian_frame(
+                F,
+                mu,
+                lam,
+                self.tets_info.projection_eigen_tolerance[None],
+                self.tets_info.projection_max_sweeps[None],
+            )
+            scale = dt * dt * self.tets_info.volume[i_t]
+            D1, D2, D3 = rest_inv[0, :], rest_inv[1, :], rest_inv[2, :]
+            D0 = -(D1 + D2 + D3)
+            D_mat = qd.Matrix.cols([D0, D1, D2, D3])
+            Y_mat = V.transpose() @ D_mat
+            is_fixed = qd.Vector.zero(gs.qd_int, 4)
+            for k in qd.static(range(4)):
+                i_v = verts_idx[k]
+                is_fixed[k] = gs.qd_int(self._nodes_state.is_fixed[i_v, i_b])
+                if is_fixed[k] == 0:
+                    i_dof = dof_start + 3 * (i_b * n_vertices + i_v)
+                    func_add_vec3(newton_rows.gradient, i_dof, scale * (P @ D_mat[:, k]))
+            i_pair = 0
+            for i in qd.static(range(4)):
+                for j in qd.static(range(i, 4)):
+                    block = qd.Matrix.zero(gs.qd_float, 3, 3)
+                    if is_fixed[i] == 0 and is_fixed[j] == 0:
+                        K_hat = func_isotropic_frame_block(Sp, cs, cd, Y_mat[:, i], Y_mat[:, j])
+                        block = scale * (U @ K_hat @ U.transpose())
+                    i_v = verts_idx[i]
+                    j_v = verts_idx[j]
+                    func_write_static_block(position_start + TET_PAIRS * i_t + i_pair, i_b, i_v, j_v, block, static_bin)
+                    i_pair += 1
+
+    @qd.func(requires_top_level=True)
+    def func_eval_energy(self, energies: qd.Tensor, envs_mask: qd.Tensor, dynamic: qd.RuntimeTyped):
+        """Accumulate per-environment Stable Neo-Hookean tetrahedral energies into `energies`."""
+        BLOCK_DIM = qd.static(256)
+        n_tets = self.tets_info.verts_idx.shape[0]
+        n_envs = self._fem_state.vertices.pos.shape[1]
+        n_total = n_envs * n_tets
+        qd.loop_config(block_dim=BLOCK_DIM)
+        for i_blk, tid in qd.ndrange((n_total + BLOCK_DIM - 1) // BLOCK_DIM, BLOCK_DIM):
+            i_th = i_blk * BLOCK_DIM + tid
+            i_b_key = gs.qd_int(-1)
+            energy = gs.qd_float(0.0)
+            if i_th < n_total:
+                i_b = i_th // n_tets
+                i_t = i_th % n_tets
+                if envs_mask[i_b]:
+                    dt = self._nodes_info.substep_dt[None]
+                    i_b_key = i_b
+                    verts_idx = self.tets_info.verts_idx[i_t]
+                    i_v0, i_v1, i_v2, i_v3 = verts_idx[0], verts_idx[1], verts_idx[2], verts_idx[3]
+                    F = func_tet_deformation_gradient(
+                        self._fem_state.vertices.pos_next[i_v0, i_b],
+                        self._fem_state.vertices.pos_next[i_v1, i_b],
+                        self._fem_state.vertices.pos_next[i_v2, i_b],
+                        self._fem_state.vertices.pos_next[i_v3, i_b],
+                        self.tets_info.rest_inv[i_t],
+                    )
+                    energy = (dt * dt * self.tets_info.volume[i_t]) * func_stable_neohookean_energy(
+                        F,
+                        self.tets_info.mu[i_t],
+                        self.tets_info.lam[i_t],
                     )
             func_add_by_key(i_b_key, energy, energies)

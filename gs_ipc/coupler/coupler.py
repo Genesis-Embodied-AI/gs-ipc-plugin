@@ -1,4 +1,4 @@
-"""Incremental Potential Contact (IPC) coupler between FEM shells and rigid bodies."""
+"""Incremental Potential Contact (IPC) coupler between FEM shells/solids and rigid bodies."""
 
 from collections.abc import Iterator
 from typing import TYPE_CHECKING
@@ -21,7 +21,7 @@ from genesis.utils.misc import (
 )
 from gs_ipc.contact import ContactRow, ContactTabular
 from gs_ipc.ipc.dop_bvh import DOP_HITS, DOPBVHHits
-from gs_ipc.materials import IPCCloth, IPCRigid
+from gs_ipc.materials import IPCCloth, IPCElastic, IPCRigid
 from gs_ipc.numerics.newton import (
     NEWTON_ERROR_CODE,
     NEWTON_SEGMENTS,
@@ -50,8 +50,15 @@ from gs_ipc.utils import HandlerGroup
 
 from .contact_model import IPCContactModel, RCCAdhesiveContactModel
 from .contact_system import ContactSystem, SurfacePrimitives
-from .fem_system import FEMShell, FEMSystem, build_fem_contact_surface, build_fem_shell_rest
-from .fem_terms import BaraffWitkinMembrane, DihedralBending, FEMInertia, QuadraticBending
+from .fem_system import (
+    FEMShell,
+    FEMSystem,
+    FEMTet,
+    build_fem_contact_surface,
+    build_fem_shell_rest,
+    build_fem_tet_rest,
+)
+from .fem_terms import BaraffWitkinMembrane, DihedralBending, FEMInertia, QuadraticBending, StableNeoHookean3D
 from .rigid_contact_proxy_system import RigidContactProxySystem, build_contact_proxies
 from .rigid_solver_adapter import RigidSolverAdapter, validate_rigid_options
 
@@ -82,34 +89,34 @@ def _concat_surface_primitives(a: SurfacePrimitives, b: SurfacePrimitives) -> Su
 
 
 def _build_auto_contact_tabular(
-    cloths_friction_mu: list[float], cloths_resistance: list[float], rigids_friction_mu: list[float], n_planes: int
+    fems_friction_mu: list[float], fems_resistance: list[float], rigids_friction_mu: list[float], n_planes: int
 ):
     """Build the contact tabular of a scene that gives none, from the friction and contact resistance of its materials.
 
-    Each cloth entity, rigid entity and plane geom takes an element of its own. The friction of a pair is the mean of
-    those of its two sides, and its resistance the mean of those of two cloths or that of its cloth against a rigid
-    body, which has none. A plane contributes neither, its pairs taking the friction and the resistance of the cloth.
-    Returns the tabular and the elements of the cloths, of the rigid entities and of the planes.
+    Each FEM entity, rigid entity and plane geom takes an element of its own. The friction of a pair is the mean of
+    those of its two sides, and its resistance the mean of those of two FEM entities or that of its FEM entity against
+    a rigid body, which has none. A plane contributes neither, its pairs taking the friction and the resistance of the
+    FEM entity. Returns the tabular and the elements of the FEM entities, of the rigid entities and of the planes.
     """
-    n_cloths, n_rigids = len(cloths_friction_mu), len(rigids_friction_mu)
+    n_fems, n_rigids = len(fems_friction_mu), len(rigids_friction_mu)
     tabular = ContactTabular(
         elements_name=(
             "default",
-            *(f"cloth_{i}" for i in range(n_cloths)),
+            *(f"fem_{i}" for i in range(n_fems)),
             *(f"rigid_{i}" for i in range(n_rigids)),
             *(f"plane_{i}" for i in range(n_planes)),
         )
     )
     elements = tabular.elements
-    cloths_element = elements[1 : 1 + n_cloths]
-    rigids_element = elements[1 + n_cloths : 1 + n_cloths + n_rigids]
-    planes_element = elements[1 + n_cloths + n_rigids :]
+    fems_element = elements[1 : 1 + n_fems]
+    rigids_element = elements[1 + n_fems : 1 + n_fems + n_rigids]
+    planes_element = elements[1 + n_fems + n_rigids :]
     # The rows are gathered first and set at once, which validates the tabular a single time. Every pair lists the
-    # element of lower id first, the cloths preceding the rigid entities and the planes.
+    # element of lower id first, the FEM entities preceding the rigid entities and the planes.
     rows = list(tabular.rows)
-    for i, (element, friction_mu, resistance) in enumerate(zip(cloths_element, cloths_friction_mu, cloths_resistance)):
+    for i, (element, friction_mu, resistance) in enumerate(zip(fems_element, fems_friction_mu, fems_resistance)):
         for element_other, friction_mu_other, resistance_other in zip(
-            cloths_element[i:], cloths_friction_mu[i:], cloths_resistance[i:]
+            fems_element[i:], fems_friction_mu[i:], fems_resistance[i:]
         ):
             friction_rate = 0.5 * (friction_mu + friction_mu_other)
             resistance_pair = 0.5 * (resistance + resistance_other)
@@ -128,7 +135,7 @@ def _build_auto_contact_tabular(
                 ContactRow(a_id=element.id, b_id=element_other.id, friction_rate=friction_mu, resistance=resistance)
             )
     tabular.rows = tuple(rows)
-    return tabular, cloths_element, rigids_element, planes_element
+    return tabular, fems_element, rigids_element, planes_element
 
 
 @qd.data_oriented
@@ -222,12 +229,13 @@ def kernel_check_intersections(
 
 
 class IPCCoupler(Coupler[IPCCouplerOptions]):
-    """Incremental Potential Contact (IPC) coupler between FEM shells and rigid bodies.
+    """Incremental Potential Contact (IPC) coupler between FEM shells/solids and rigid bodies.
 
-    The coupler builds one system per role (the FEM shells and their energy terms, the rigid solver adapter, the rigid
-    contact proxies and the contact system), registers them into the stages of a single Newton solve, and runs that
-    solve every substep. It is active when the scene holds FEM shell entities (``gs.materials.FEM.Cloth`` or
-    ``IPCCloth``). Otherwise ``RigidSolver`` runs its standard path.
+    The coupler builds one system per role (the FEM shells and volumetric tetrahedra and their energy terms, the rigid
+    solver adapter, the rigid contact proxies and the contact system), registers them into the stages of a single
+    Newton solve, and runs that solve every substep. It is active when the scene holds FEM entities
+    (``gs.materials.FEM.Cloth``, ``IPCCloth``, ``gs.materials.FEM.Elastic``, or ``IPCElastic``). Otherwise
+    ``RigidSolver`` runs its standard path.
     """
 
     is_checkpointable = True
@@ -251,7 +259,7 @@ class IPCCoupler(Coupler[IPCCouplerOptions]):
 
         self._fem_system: FEMSystem | None = None
         self._fem_inertia: FEMInertia | None = None
-        self._fem_terms: list[BaraffWitkinMembrane | QuadraticBending | DihedralBending] = []
+        self._fem_terms: list[BaraffWitkinMembrane | QuadraticBending | DihedralBending | StableNeoHookean3D] = []
         self._rigid_solver_adapter: RigidSolverAdapter | None = None
         self._rigid_contact_proxy_system: RigidContactProxySystem | None = None
         self._contact_system: ContactSystem | None = None
@@ -267,7 +275,7 @@ class IPCCoupler(Coupler[IPCCouplerOptions]):
 
     @property
     def is_active(self) -> bool:
-        """Whether the coupler is active in this scene, which holds at least one FEM shell entity."""
+        """Whether the coupler is active in this scene, which holds at least one FEM entity."""
         return self._is_active
 
     @property
@@ -276,8 +284,7 @@ class IPCCoupler(Coupler[IPCCouplerOptions]):
         return self._rigid_contact_proxy_system is not None and self._rigid_contact_proxy_system.has_moving_proxies
 
     def resolve_handover(self):
-        has_cloth = any(isinstance(entity.material, gs.materials.FEM.Cloth) for entity in self._fem_solver.entities)
-        if not has_cloth:
+        if len(self._fem_solver.entities) == 0:
             return {}
         handover = {FEMSolver: FEM_STAGE.SUBSTEP_START}
         has_moving_proxies = any(
@@ -295,17 +302,31 @@ class IPCCoupler(Coupler[IPCCouplerOptions]):
     def build(self, n_envs: int) -> None:
         super().build(n_envs)
         fem_entities = self._fem_solver.entities
-        has_cloth = any(isinstance(entity.material, gs.materials.FEM.Cloth) for entity in fem_entities)
-        self._is_active = has_cloth
+        self._is_active = len(fem_entities) > 0
         if not self._is_active:
             self._is_built = True
             return
 
         if gs.np_float == np.float32:
             # FIXME: remove once the IPC barrier and the shell bending are numerically stable in single precision
-            gs.raise_exception("IPCCoupler requires double precision (`gs.init(precision='64')`) for cloth.")
-        if any(not isinstance(entity.material, gs.materials.FEM.Cloth) for entity in fem_entities):
-            gs.raise_exception("IPCCoupler supports FEM.Cloth entities alone, not volumetric FEM entities.")
+            gs.raise_exception("IPCCoupler requires double precision (`gs.init(precision='64')`).")
+        supported_materials = (gs.materials.FEM.Cloth, gs.materials.FEM.Elastic)
+        for entity in fem_entities:
+            if isinstance(entity.material, gs.materials.FEM.Muscle) or not isinstance(
+                entity.material, supported_materials
+            ):
+                gs.raise_exception(
+                    f"IPCCoupler supports FEM.Cloth and FEM.Elastic entities alone, got {type(entity.material).__name__}."
+                )
+            if (
+                isinstance(entity.material, gs.materials.FEM.Elastic)
+                and "model" in entity.material.model_fields_set
+                and entity.material.model != "stable_neohookean"
+            ):
+                gs.raise_exception(
+                    "IPCCoupler supports only the 'stable_neohookean' constitutive model for FEM.Elastic entities, "
+                    f"got '{entity.material.model}'."
+                )
 
         substep_dt = self.sim.substep_dt
         plane_geoms = [geom for geom in self._rigid_solver.geoms if geom.type == gs.GEOM_TYPE.PLANE]
@@ -316,17 +337,17 @@ class IPCCoupler(Coupler[IPCCouplerOptions]):
         tabular = self.options.contact_tabular
         rigid_entities = self._rigid_solver.entities
         if tabular is None:
-            cloths_resistance = []
+            fems_resistance = []
             for entity in fem_entities:
                 if entity.material.contact_resistance is not None:
-                    cloths_resistance.append(entity.material.contact_resistance)
+                    fems_resistance.append(entity.material.contact_resistance)
                 elif self.options.kappa is not None:
-                    cloths_resistance.append(self.options.kappa)
+                    fems_resistance.append(self.options.kappa)
                 else:
-                    cloths_resistance.append(max(1e4, entity.material.E))
-            tabular, cloths_element, rigids_element, halfplanes_element = _build_auto_contact_tabular(
+                    fems_resistance.append(max(1e4, entity.material.E))
+            tabular, fems_element, rigids_element, halfplanes_element = _build_auto_contact_tabular(
                 [entity.material.friction_mu for entity in fem_entities],
-                cloths_resistance,
+                fems_resistance,
                 [entity.material.coup_friction for entity in rigid_entities],
                 len(plane_geoms),
             )
@@ -344,14 +365,18 @@ class IPCCoupler(Coupler[IPCCouplerOptions]):
                     f"{sorted(ignored_names)} set on the coupler options or the materials."
                 )
             for entity in (*fem_entities, *rigid_entities):
-                element = entity.material.contact_element if isinstance(entity.material, (IPCCloth, IPCRigid)) else None
+                element = (
+                    entity.material.contact_element
+                    if isinstance(entity.material, (IPCCloth, IPCElastic, IPCRigid))
+                    else None
+                )
                 if element is not None and element not in tabular.elements:
                     gs.raise_exception(
                         f"The contact element '{element.name or element.id}' of entity {entity.idx} belongs to another "
                         "tabular than 'IPCCouplerOptions.contact_tabular'."
                     )
-            cloths_element = [
-                (entity.material.contact_element if isinstance(entity.material, IPCCloth) else None)
+            fems_element = [
+                (entity.material.contact_element if isinstance(entity.material, (IPCCloth, IPCElastic)) else None)
                 or tabular.default_element
                 for entity in fem_entities
             ]
@@ -365,42 +390,61 @@ class IPCCoupler(Coupler[IPCCouplerOptions]):
         element_pairs_friction_mu = np.array([[pair.friction_rate for pair in row] for row in element_pairs])
         element_pairs_resistance = np.array([[pair.resistance for pair in row] for row in element_pairs])
 
-        # The cloth material is translated into FEM shell parameters here, once for the whole IPC backend
-        shells = []
-        for entity, element in zip(fem_entities, cloths_element):
+        # Translate FEM materials into shell and volumetric tetrahedral element descriptors once at build time
+        shells: list[FEMShell] = []
+        tets: list[FEMTet] = []
+        for entity, element in zip(fem_entities, fems_element):
             material = entity.material
-            assert isinstance(material, gs.materials.FEM.Cloth)
-            if isinstance(material, IPCCloth):
-                shear_modulus = material.E / 2.0 if material.shear_modulus is None else material.shear_modulus
-                bending = material.bending
-                bending_E = material.E if material.bending_E is None else material.bending_E
-                strain_limit_multiplier = material.strain_limit_multiplier
-                contact_thickness = (
-                    material.thickness if material.contact_thickness is None else material.contact_thickness
+            pos = tensor_to_array(entity.init_positions, dtype=gs.np_float)
+            if isinstance(material, gs.materials.FEM.Cloth):
+                if isinstance(material, IPCCloth):
+                    shear_modulus = material.E / 2.0 if material.shear_modulus is None else material.shear_modulus
+                    bending = material.bending
+                    bending_E = material.E if material.bending_E is None else material.bending_E
+                    strain_limit_multiplier = material.strain_limit_multiplier
+                    contact_thickness = (
+                        material.thickness if material.contact_thickness is None else material.contact_thickness
+                    )
+                else:
+                    shear_modulus = material.E / 2.0
+                    bending = "quadratic"
+                    bending_E = material.E
+                    strain_limit_multiplier = 100.0
+                    contact_thickness = material.thickness
+                shells.append(
+                    FEMShell(
+                        pos=pos,
+                        tris=entity.elems,
+                        v_start=entity.v_start,
+                        thickness=material.thickness,
+                        rho=material.rho,
+                        E=material.E,
+                        shear_modulus=shear_modulus,
+                        bending=bending,
+                        bending_E=bending_E,
+                        strain_limit_multiplier=strain_limit_multiplier,
+                        contact_thickness=contact_thickness,
+                        element_idx=element.id,
+                    )
                 )
             else:
-                shear_modulus = material.E / 2.0
-                bending = "quadratic"
-                bending_E = material.E
-                strain_limit_multiplier = 100.0
-                contact_thickness = material.thickness
-            shells.append(
-                FEMShell(
-                    pos=tensor_to_array(entity.init_positions, dtype=gs.np_float),
-                    tris=entity.elems,
-                    v_start=entity.v_start,
-                    thickness=material.thickness,
-                    rho=material.rho,
-                    E=material.E,
-                    shear_modulus=shear_modulus,
-                    bending=bending,
-                    bending_E=bending_E,
-                    strain_limit_multiplier=strain_limit_multiplier,
-                    contact_thickness=contact_thickness,
-                    element_idx=element.id,
+                assert isinstance(material, gs.materials.FEM.Elastic)
+                contact_thickness = material.contact_thickness if isinstance(material, IPCElastic) else 0.0
+                tets.append(
+                    FEMTet(
+                        pos=pos,
+                        tets=entity.elems,
+                        surface_tris=entity.surface_triangles,
+                        v_start=entity.v_start,
+                        rho=material.rho,
+                        E=material.E,
+                        nu=material.nu,
+                        contact_thickness=contact_thickness,
+                        element_idx=element.id,
+                    )
                 )
-            )
-        surface = build_fem_contact_surface(shells, self.options)
+        surface, surface_node_idx = build_fem_contact_surface(shells, tets, self.options)
+        n_fem_surface_verts = len(surface_node_idx)
         n_fem_bodies = int(surface.vertices_body_idx.max(initial=-1)) + 1
         rigids_element_idx = {entity.idx: element.id for entity, element in zip(rigid_entities, rigids_element)}
         contact_proxies = (
@@ -424,7 +468,7 @@ class IPCCoupler(Coupler[IPCCouplerOptions]):
                     "NaN or non-positive curvature detected in IPCCoupler Newton/PCG solve."
                 ),
                 NEWTON_ERROR_CODE.INVALID_INITIAL_STATE: lambda: (
-                    "Cloth vertex started within the contact thickness of another surface."
+                    "FEM vertex started within the contact thickness of another surface."
                 ),
                 NEWTON_ERROR_CODE.INVALID_FEASIBILITY_PATH: lambda: (
                     "Rigid contact proxy exceeded its kinematic consistency path bound."
@@ -452,7 +496,7 @@ class IPCCoupler(Coupler[IPCCouplerOptions]):
         self._contact_system = ContactSystem(
             n_envs=self.n_envs_,
             substep_dt=substep_dt,
-            n_halfplane_vertices=self._fem_solver.n_vertices,
+            n_halfplane_vertices=n_fem_surface_verts,
             surface=surface,
             element_pairs_friction_mu=element_pairs_friction_mu,
             element_pairs_resistance=element_pairs_resistance,
@@ -463,12 +507,28 @@ class IPCCoupler(Coupler[IPCCouplerOptions]):
             model=self._contact_model,
             options=self.options,
         )
-        rest = build_fem_shell_rest(shells)
+        nodes_mass = np.zeros(self._fem_solver.n_vertices, dtype=gs.np_float)
+        shell_rest = build_fem_shell_rest(shells) if shells else None
+        if shell_rest is not None:
+            offset = 0
+            for shell in shells:
+                n = len(shell.pos)
+                nodes_mass[shell.v_start : shell.v_start + n] = shell_rest.vertices_mass[offset : offset + n]
+                offset += n
+        tet_rest = build_fem_tet_rest(tets) if tets else None
+        if tet_rest is not None:
+            offset = 0
+            for tet in tets:
+                n = len(tet.pos)
+                nodes_mass[tet.v_start : tet.v_start + n] = tet_rest.vertices_mass[offset : offset + n]
+                offset += n
+
         self._fem_system = FEMSystem(
             n_envs=self.n_envs_,
             substep_dt=substep_dt,
             fem_solver=self._fem_solver,
-            nodes_mass=rest.vertices_mass,
+            nodes_mass=nodes_mass,
+            surface_node_idx=surface_node_idx,
             links_state=self._rigid_solver.dyn_state.links,
             contact_state=self._contact_system.contact_state,
             options=self.options,
@@ -483,7 +543,7 @@ class IPCCoupler(Coupler[IPCCouplerOptions]):
         if has_proxies:
             self._rigid_contact_proxy_system = RigidContactProxySystem(
                 n_envs=self.n_envs_,
-                vertex_start=self._fem_solver.n_vertices,
+                vertex_start=n_fem_surface_verts,
                 contact_proxies=contact_proxies,
                 links_state=self._rigid_solver.dyn_state.links,
                 links_info=self._rigid_solver.dyn_info.links,
@@ -507,15 +567,20 @@ class IPCCoupler(Coupler[IPCCouplerOptions]):
         nodes = (fem_system.nodes_state, fem_system.nodes_info)
         self._fem_inertia = FEMInertia(fem_system.segment_config, fem_state, *nodes)
         self._fem_inertia.build(self._newton_stages)
-        for term_cls, n_elements in (
-            (BaraffWitkinMembrane, len(rest.triangles_verts_idx)),
-            (QuadraticBending, len(rest.quadratic_hinges_verts_idx)),
-            (DihedralBending, len(rest.dihedral_hinges_verts_idx)),
-        ):
-            if n_elements > 0:
-                self._fem_terms.append(term_cls(fem_system.segment_config, rest, fem_state, *nodes))
-        for term in self._fem_terms:
-            term.build(self._newton_stages, rest)
+        if shell_rest is not None:
+            for term_cls, n_elements in (
+                (BaraffWitkinMembrane, len(shell_rest.triangles_verts_idx)),
+                (QuadraticBending, len(shell_rest.quadratic_hinges_verts_idx)),
+                (DihedralBending, len(shell_rest.dihedral_hinges_verts_idx)),
+            ):
+                if n_elements > 0:
+                    term = term_cls(fem_system.segment_config, shell_rest, fem_state, *nodes)
+                    self._fem_terms.append(term)
+                    term.build(self._newton_stages, shell_rest)
+        if tet_rest is not None and len(tet_rest.tets_verts_idx) > 0:
+            tet_term = StableNeoHookean3D(fem_system.segment_config, tet_rest, fem_state, *nodes)
+            self._fem_terms.append(tet_term)
+            tet_term.build(self._newton_stages, tet_rest)
         if self._rigid_solver_adapter is not None:
             self._rigid_solver_adapter.build(self._newton_stages)
         if self._rigid_contact_proxy_system is not None:
