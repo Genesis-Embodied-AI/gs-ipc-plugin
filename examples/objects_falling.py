@@ -28,8 +28,8 @@ def main():
             kappa=1e5,
         ),
         viewer_options=gs.options.ViewerOptions(
-            camera_pos=(2.5, 2.5, 1.5),
-            camera_lookat=(0.0, 0.0, 0.3),
+            camera_pos=(1.6, 1.5, 1.0),
+            camera_lookat=(0.05, 0.0, 0.22),
         ),
         show_viewer=args.vis,
     )
@@ -42,10 +42,10 @@ def main():
 
         scene.add_entity(
             morph=gs.morphs.Mesh(
-                pos=(0.0, 0.0, 1.0),
-                euler=(120.0, -30.0, 0.0),
+                pos=(0.0, 0.0, 0.50),
+                euler=(20.0, -15.0, 0.0),
                 file=cloth_file,
-                scale=1.5,
+                scale=0.85,
             ),
             material=IPCCloth(
                 E=1e5,
@@ -60,8 +60,8 @@ def main():
         )
         scene.add_entity(
             morph=gs.morphs.Box(
-                pos=(-0.25, 0.0, 0.3),
-                size=(0.2, 0.2, 0.2),
+                pos=(-0.15, -0.05, 0.14),
+                size=(0.24, 0.24, 0.24),
             ),
             material=gs.materials.Rigid(
                 rho=500.0,
@@ -72,12 +72,12 @@ def main():
         )
         scene.add_entity(
             morph=gs.morphs.Sphere(
-                pos=(0.25, 0.0, 0.1),
-                radius=0.08,
+                pos=(0.18, 0.10, 0.82),
+                radius=0.14,
             ),
             material=IPCElastic(
-                E=1.0e4,
-                nu=0.3,
+                E=1.5e4,
+                nu=0.38,
                 rho=1000.0,
             ),
             surface=gs.surfaces.Plastic(

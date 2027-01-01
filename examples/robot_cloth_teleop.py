@@ -125,7 +125,8 @@ def main():
     franka.set_dofs_kp(500.0, dofs_idx_local=finger_dofs_idx)
     franka.set_dofs_kv(50.0, dofs_idx_local=finger_dofs_idx)
 
-    qpos = (2.2116, -1.5328, -0.7347, -1.7235, -1.3377, 0.7519, -1.4410, 0.04, 0.04)
+    qpos = franka.inverse_kinematics(link=ee_link, pos=target_init_pos, quat=target_init_quat)
+    qpos[finger_dofs_idx] = 0.04
     franka.set_qpos(qpos)
     franka.control_dofs_position(qpos)
 
