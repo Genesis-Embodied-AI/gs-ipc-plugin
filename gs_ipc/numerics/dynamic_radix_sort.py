@@ -4,13 +4,36 @@ import quadrants as qd
 
 import genesis as gs
 from genesis.utils.data import Data, DataKind, Size, field
+from genesis.utils.misc import get_gpu_block_shared_memory_bytes
 
-# The digits of a pass, one byte of a key, and the keys a tile of a GPU pass ranks: 8 for each of its 256 threads
-# (sized so static shared memory stays within CUDA's 48 KB per-block limit across sm_75+ GPUs).
+# The digits of a pass, one byte of a key, and the chunks of a CPU pass (each counted and scattered by one thread).
 RADIX_DIGITS = 256
-TILE_KEYS = 8 * 256
-# The chunks of a CPU pass, each one counted and scattered by one thread
 CPU_CHUNKS = 256
+# Bounded keys-per-thread choices for the 256-thread GPU onesweep tile.
+# Each key takes 12 B (u64 key + i32 permutation) packed into one shared array so sizes > 48 KiB lower to
+# Quadrants's dynamic opt-in shared memory path while leaving the fixed 18.5 KiB buffers below CUDA's 48 KiB static
+# shared memory limit.
+_ONESWEEP_BLOCK_DIM = 256
+_ONESWEEP_FIXED_SHARED_BYTES = (1 + 2 * RADIX_DIGITS + 2 * (_ONESWEEP_BLOCK_DIM // 32) * RADIX_DIGITS) * 4 + 512
+_ONESWEEP_BYTES_PER_KEY = 12
+_CUDA_STATIC_SHARED_LIMIT = 49152
+_KEYS_PER_THREAD_CHOICES = (4, 8, 24)
+
+
+def radix_sort_keys_per_thread() -> int:
+    """Return the GPU onesweep keys-per-thread fitting the active device's block shared memory."""
+    if gs.backend == gs.cpu:
+        return _KEYS_PER_THREAD_CHOICES[-1]
+    block_bytes = get_gpu_block_shared_memory_bytes()
+    for keys_per_thread in reversed(_KEYS_PER_THREAD_CHOICES):
+        buf_bytes = _ONESWEEP_BLOCK_DIM * keys_per_thread * _ONESWEEP_BYTES_PER_KEY
+        total_bytes = _ONESWEEP_FIXED_SHARED_BYTES + buf_bytes
+        if total_bytes <= block_bytes and (
+            buf_bytes > _CUDA_STATIC_SHARED_LIMIT or total_bytes <= _CUDA_STATIC_SHARED_LIMIT
+        ):
+            return keys_per_thread
+    return _KEYS_PER_THREAD_CHOICES[0]
+
 
 RADIX_PASSES = Size("radix_passes")
 RADIX_TILES = Size("radix_tiles")
@@ -48,9 +71,10 @@ def dynamic_radix_sort_sizes(key_bits: int, capacity: int) -> dict[Size, int]:
         Maximum number of keys the sort runs over.
     """
     assert key_bits in (32, 64)
+    tile_keys = _ONESWEEP_BLOCK_DIM * radix_sort_keys_per_thread()
     return {
         RADIX_PASSES: key_bits // 8,
-        RADIX_TILES: max((capacity + TILE_KEYS - 1) // TILE_KEYS, 1),
+        RADIX_TILES: max((capacity + tile_keys - 1) // tile_keys, 1),
         RADIX_CHUNKS: CPU_CHUNKS if gs.backend == gs.cpu else 1,
     }
 
@@ -68,16 +92,20 @@ def func_key_digit(i_pass: int, key, key_bits: qd.template()):
 
 @qd.func
 def func_rank_warp_striped_keys(
-    tid: int, digits: qd.template(), ranks: qd.template(), sh_block_prefixes: qd.template()
+    tid: int,
+    digits: qd.template(),
+    ranks: qd.template(),
+    sh_block_prefixes: qd.template(),
+    keys_per_thread: qd.template(),
 ):
-    """Rank the keys of a tile by their digit, the 8 keys of every thread striped over its warp.
+    """Rank the keys of a tile by their digit, the `keys_per_thread` keys of every thread striped over its warp.
 
     Every thread gets the rank of each of its keys among the keys of the tile of the same digit, and the threads of the
     first 256 the number of keys of the tile of their digit, whose exclusive sum over the digits lands in
     `sh_block_prefixes`. Returns the count and the exclusive sum of the digit of the thread.
     """
     N_WARPS = qd.static(8)
-    KEYS_PER_THREAD = qd.static(8)
+    KEYS_PER_THREAD = qd.static(keys_per_thread)
     i_lane = gs.qd_int(qd.simt.subgroup.invocation_id())
     i_warp = tid // 32
     sh_warp_offsets = qd.simt.block.SharedArray((N_WARPS * 256,), gs.qd_int)
@@ -186,9 +214,11 @@ def func_scan_bins(sorter: DynamicRadixSortScratch):
 
 
 @qd.func(requires_top_level=True)
-def func_clear_lookback(i_pass: int, n_keys: qd.Tensor, sorter: DynamicRadixSortScratch):
+def func_clear_lookback(
+    i_pass: int, n_keys: qd.Tensor, sorter: DynamicRadixSortScratch, keys_per_thread: qd.template()
+):
     BLOCK_DIM = qd.static(256)
-    TILE = qd.static(2048)
+    TILE = qd.static(BLOCK_DIM * keys_per_thread)
     qd.loop_config(name="radix_sort_clear_lookback", block_dim=BLOCK_DIM)
     for i_tile, tid in qd.ndrange(qd.max((n_keys[()] + TILE - 1) // TILE, 1), BLOCK_DIM):
         sorter.lookback_status[i_tile, tid] = 0
@@ -206,6 +236,7 @@ def func_onesweep_pass(
     n_keys: qd.Tensor,
     sorter: DynamicRadixSortScratch,
     key_bits: qd.template(),
+    keys_per_thread: qd.template(),
 ):
     """Scatter the keys and the permutation by their digit of a pass, ranking the tiles in their order of arrival.
 
@@ -213,7 +244,7 @@ def func_onesweep_pass(
     direction.
     """
     BLOCK_DIM = qd.static(256)
-    KEYS_PER_THREAD = qd.static(8)
+    KEYS_PER_THREAD = qd.static(keys_per_thread)
     TILE = qd.static(BLOCK_DIM * KEYS_PER_THREAD)
     qd.loop_config(name="radix_sort_onesweep", block_dim=BLOCK_DIM)
     for _i_blk, tid in qd.ndrange(qd.max((n_keys[()] + TILE - 1) // TILE, 1), BLOCK_DIM):
@@ -229,8 +260,9 @@ def func_onesweep_pass(
         i_tile = sh_tile_slot[0]
         sh_block_prefixes = qd.simt.block.SharedArray((256,), gs.qd_int)
         sh_tile_prefixes = qd.simt.block.SharedArray((256,), gs.qd_int)
-        sh_sorted_keys = qd.simt.block.SharedArray((TILE,), qd.u64)
-        sh_sorted_permutation = qd.simt.block.SharedArray((TILE,), gs.qd_int)
+        # Pack sorted keys (lo32, hi32) and permutation (i32) into one shared buffer so large tiles (> 48 KiB) lower
+        # to Quadrants's dynamic opt-in shared memory path while leaving the fixed buffers below CUDA's 48 KiB cap.
+        sh_sorted = qd.simt.block.SharedArray((3 * TILE,), qd.u32)
 
         keys32 = qd.Vector.zero(qd.u32, KEYS_PER_THREAD)
         keys64 = qd.Vector.zero(qd.u64, KEYS_PER_THREAD)
@@ -252,7 +284,9 @@ def func_onesweep_pass(
                 keys64[k] = key64
                 digits[k] = func_key_digit(i_pass, key64, key_bits)
 
-        local_count, _block_prefix = func_rank_warp_striped_keys(tid, digits, local_ranks, sh_block_prefixes)
+        local_count, _block_prefix = func_rank_warp_striped_keys(
+            tid, digits, local_ranks, sh_block_prefixes, KEYS_PER_THREAD
+        )
         # The padding of the last tile counts as keys of the last digit, which no tile publishes
         if tid == 255:
             local_count = local_count - qd.min(qd.max(i_tile * TILE + TILE - n, 0), TILE)
@@ -261,11 +295,10 @@ def func_onesweep_pass(
             if i_in < n:
                 i_digit = digits[k]
                 i_sorted = sh_block_prefixes[i_digit] + local_ranks[k]
-                if qd.static(key_bits == 32):
-                    sh_sorted_keys[i_sorted] = qd.u64(keys32[k])
-                else:
-                    sh_sorted_keys[i_sorted] = keys64[k]
-                sh_sorted_permutation[i_sorted] = qd.select(is_even, permutation_in[i_in], permutation_out[i_in])
+                key_u64 = qd.u64(keys32[k]) if qd.static(key_bits == 32) else keys64[k]
+                sh_sorted[i_sorted] = qd.u32(key_u64 & qd.u64(0xFFFFFFFF))
+                sh_sorted[TILE + i_sorted] = qd.u32(key_u64 >> qd.u64(32))
+                sh_sorted[2 * TILE + i_sorted] = qd.u32(qd.select(is_even, permutation_in[i_in], permutation_out[i_in]))
 
         # The keys of every digit in the tiles before this one, read back tile by tile until a tile holding them all
         tile_prefix = gs.qd_int(0)
@@ -299,10 +332,10 @@ def func_onesweep_pass(
         for k in qd.static(range(KEYS_PER_THREAD)):
             i_sorted = k * BLOCK_DIM + tid
             if i_sorted < n_tile_keys:
-                key = sh_sorted_keys[i_sorted]
+                key = qd.u64(sh_sorted[i_sorted]) | (qd.u64(sh_sorted[TILE + i_sorted]) << qd.u64(32))
                 i_digit = func_key_digit(i_pass, key, key_bits=64)
                 i_out = sorter.bins[i_pass, i_digit] + sh_tile_prefixes[i_digit] + i_sorted - sh_block_prefixes[i_digit]
-                perm = sh_sorted_permutation[i_sorted]
+                perm = gs.qd_int(sh_sorted[2 * TILE + i_sorted])
                 if is_even:
                     if qd.static(key_bits == 32):
                         keys_out[i_out] = qd.u32(key)
@@ -402,6 +435,7 @@ def func_dynamic_radix_sort(
                     key_bits=key_bits,
                 )
     else:
+        KEYS_PER_THREAD = qd.static(radix_sort_keys_per_thread())
         func_clear_bins(sorter)
         func_count_digits(keys, n_keys, sorter, key_bits)
         func_scan_bins(sorter)
@@ -409,9 +443,17 @@ def func_dynamic_radix_sort(
             sorter.pass_idx[()] = 0
             sorter.is_pass_running[()] = 1
         while qd.graph.do_while(sorter.is_pass_running):
-            func_clear_lookback(sorter.pass_idx[()], n_keys, sorter)
+            func_clear_lookback(sorter.pass_idx[()], n_keys, sorter, KEYS_PER_THREAD)
             func_onesweep_pass(
-                sorter.pass_idx[()], keys, keys_buffer, permutation, permutation_buffer, n_keys, sorter, key_bits
+                sorter.pass_idx[()],
+                keys,
+                keys_buffer,
+                permutation,
+                permutation_buffer,
+                n_keys,
+                sorter,
+                key_bits,
+                KEYS_PER_THREAD,
             )
             for _ in range(1):
                 sorter.pass_idx[()] = sorter.pass_idx[()] + 1
