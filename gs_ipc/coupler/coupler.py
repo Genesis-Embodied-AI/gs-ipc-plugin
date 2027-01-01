@@ -1,0 +1,621 @@
+"""Incremental Potential Contact (IPC) coupler between FEM shells and rigid bodies."""
+
+from collections.abc import Iterator
+from typing import TYPE_CHECKING
+
+import numpy as np
+import torch
+
+import quadrants as qd
+
+import genesis as gs
+from genesis.engine.couplers import Coupler
+from genesis.engine.solvers import FEM_STAGE, FEMSolver
+from genesis.engine.state_change import StateChange, Tracker
+from genesis.utils.data import ENVS, ConfigItem, Data, DataItem, DataKind, field, iter_data
+from genesis.utils.misc import (
+    assign_indexed_tensor,
+    indices_to_mask,
+    qd_to_numpy,
+    tensor_to_array,
+)
+from gs_ipc.ipc.dop_bvh import DOP_HITS, DOPBVHHits
+from gs_ipc.materials import IPCCloth
+from gs_ipc.numerics.newton import (
+    NEWTON_ERROR_CODE,
+    NEWTON_SEGMENTS,
+    NEWTON_STATUS,
+    NewtonLoopsState,
+    NewtonStages,
+    NewtonState,
+    kernel_clear_newton_status,
+    kernel_commit_newton_solve,
+    kernel_compute_newton_direction,
+    kernel_init_newton_solve,
+    kernel_line_search,
+)
+from gs_ipc.numerics.newton_rows import (
+    STATIC_BLOCKS,
+    STATIC_BLOCKS_PLUS_ONE,
+    STATIC_POSITIONS,
+    NewtonRowsState,
+    build_static_bin_plan,
+    destroy_newton_rows,
+    grow_newton_rows,
+)
+from gs_ipc.options import IPCCouplerOptions
+from gs_ipc.utils import HandlerGroup
+
+from .contact_model import IPCContactModel
+from .contact_system import ContactSystem
+from .fem_system import FEMShell, FEMSystem, build_fem_contact_surface, build_fem_shell_rest
+from .fem_terms import BaraffWitkinMembrane, DihedralBending, FEMInertia, QuadraticBending
+
+if TYPE_CHECKING:
+    from genesis.engine.simulator import Simulator
+
+# Internal line-search parameters hidden from IPCCouplerOptions
+LINE_SEARCH_MAX_ITERATIONS = 12
+LINE_SEARCH_SHRINK = 0.5
+
+
+class CouplerErrno(Data, kind=DataKind.STATE, shape=(ENVS,)):
+    """Sticky per-environment error flags of the IPC coupler."""
+
+    errno: qd.Tensor = field(int)
+
+
+@qd.data_oriented
+class PredictHandlers(HandlerGroup):
+    """Coupler-level dispatch group for start-of-substep free prediction."""
+
+    @qd.func(requires_top_level=True)
+    def func_predict(self):
+        for handler in qd.static(self.items):
+            handler.func_predict()
+
+
+@qd.data_oriented
+class KinematicMapHandlers(HandlerGroup):
+    """Coupler-level dispatch group for publishing entity poses to the contact surface."""
+
+    @qd.func(requires_top_level=True)
+    def func_forward_vertices(self):
+        for handler in qd.static(self.items):
+            handler.func_forward_vertices()
+
+    @qd.func(requires_top_level=True)
+    def func_reset_and_forward_vertices(self, envs_mask: qd.Tensor):
+        for handler in qd.static(self.items):
+            handler.func_reset_and_forward_vertices(envs_mask)
+
+
+# FIXME: quadrants#1039 - the fastcache key misses the fields a data_oriented handler reads through its methods,
+# so kernels taking handler groups or contact systems go without fastcache until the issue is fixed.
+@qd.kernel(graph=True)
+def kernel_predict(
+    newton_loops: NewtonLoopsState,
+    predict_handlers: qd.template(),
+    kinematic_map_handlers: qd.template(),
+):
+    """Clear substep Newton status bits, run free prediction, and publish contact surface vertices."""
+    for _ in range(1):
+        newton_loops.status[()] = newton_loops.status[()] & (
+            ~int(
+                NEWTON_STATUS.RUNNING
+                | NEWTON_STATUS.ROWS_OVERFLOW
+                | NEWTON_STATUS.SEARCH_OVERFLOW
+                | NEWTON_STATUS.TRUNCATED
+                | NEWTON_STATUS.FAILED_ITERATIONS
+            )
+        )
+    predict_handlers.func_predict()
+    kinematic_map_handlers.func_forward_vertices()
+
+
+@qd.kernel(graph=True)
+def kernel_forward_vertices(
+    envs_mask: qd.types.ndarray(),
+    kinematic_map_handlers: qd.template(),
+):
+    """Synchronize entity poses and publish contact surface vertices for the selected environments."""
+    kinematic_map_handlers.func_reset_and_forward_vertices(envs_mask)
+
+
+@qd.kernel(graph=True)
+def kernel_contact_search(
+    contact_dyn: qd.RuntimeTyped,
+    status: qd.Tensor,
+    contact_system: qd.template(),
+    query_tree_config: qd.template(),
+    query_groups_tree_config: qd.template(),
+    is_swept: qd.template(),
+):
+    """Run broad-phase contact search and candidate reach filtering."""
+    contact_system.func_search(contact_dyn, status, query_tree_config, query_groups_tree_config, is_swept)
+
+
+@qd.kernel(graph=True)
+def kernel_check_intersections(
+    contact_dyn: qd.RuntimeTyped,
+    intersections: DOPBVHHits,
+    contact_system: qd.template(),
+    query_tree_config: qd.template(),
+    query_groups_tree_config: qd.template(),
+):
+    """Run unswept broad-phase queries and collect edge-triangle intersection triplets."""
+    contact_system.func_find_intersections(contact_dyn, intersections, query_tree_config, query_groups_tree_config)
+
+
+class IPCCoupler(Coupler[IPCCouplerOptions]):
+    """Incremental Potential Contact (IPC) coupler between FEM shells and rigid bodies.
+
+    The coupler builds one system per role (the FEM shells and their energy terms, the rigid solver adapter, the rigid
+    contact proxies and the contact system), registers them into the stages of a single Newton solve, and runs that
+    solve every substep. It is active when the scene holds FEM shell entities (``gs.materials.FEM.Cloth`` or
+    ``IPCCloth``). Otherwise ``RigidSolver`` runs its standard path.
+    """
+
+    is_checkpointable = True
+    is_differentiable = False
+
+    def __init__(
+        self,
+        simulator: "Simulator",
+        options: IPCCouplerOptions,
+    ) -> None:
+        super().__init__(simulator, options)
+        self._rigid_solver = simulator.rigid_solver
+        self._fem_solver = simulator.fem_solver
+        self._is_active = False
+
+        self._errno_data: CouplerErrno | None = None
+        self._newton_state: NewtonState | None = None
+        self._newton_rows: NewtonRowsState | None = None
+        self._newton_rows_retired: list[NewtonRowsState] = []
+        self._is_dynamic_destroyed = False
+
+        self._fem_system: FEMSystem | None = None
+        self._fem_inertia: FEMInertia | None = None
+        self._fem_terms: list[BaraffWitkinMembrane | QuadraticBending | DihedralBending] = []
+        self._contact_system: ContactSystem | None = None
+        self._contact_model: IPCContactModel | None = None
+        self._newton_stages: NewtonStages | None = None
+        self._predict_handlers: PredictHandlers | None = None
+        self._kinematic_map_handlers: KinematicMapHandlers | None = None
+
+        self._envs_is_started: torch.Tensor | None = None
+        self._pending_geometry_mask: torch.Tensor | None = None
+        self._rigid_geom_tracker: Tracker | None = None
+        self._fem_geom_tracker: Tracker | None = None
+
+    @property
+    def is_active(self) -> bool:
+        """Whether the coupler is active in this scene, which holds at least one FEM shell entity."""
+        return self._is_active
+
+    def resolve_handover(self):
+        has_cloth = any(isinstance(entity.material, gs.materials.FEM.Cloth) for entity in self._fem_solver.entities)
+        return {FEMSolver: FEM_STAGE.SUBSTEP_START} if has_cloth else {}
+
+    @gs.assert_unbuilt
+    def build(self, n_envs: int) -> None:
+        super().build(n_envs)
+        fem_entities = self._fem_solver.entities
+        has_cloth = any(isinstance(entity.material, gs.materials.FEM.Cloth) for entity in fem_entities)
+        self._is_active = has_cloth
+        if not self._is_active:
+            self._is_built = True
+            return
+
+        if gs.np_float == np.float32:
+            # FIXME: remove once the IPC barrier and the shell bending are numerically stable in single precision
+            gs.raise_exception("IPCCoupler requires double precision (`gs.init(precision='64')`) for cloth.")
+        if any(not isinstance(entity.material, gs.materials.FEM.Cloth) for entity in fem_entities):
+            gs.raise_exception("IPCCoupler supports FEM.Cloth entities alone, not volumetric FEM entities.")
+
+        substep_dt = self.sim.substep_dt
+        plane_geoms = [geom for geom in self._rigid_solver.geoms if geom.type == gs.GEOM_TYPE.PLANE]
+        assert all(geom.is_fixed for geom in plane_geoms)
+        halfplanes_geom_idx = [geom.idx for geom in plane_geoms]
+
+        # The cloth material is translated into FEM shell parameters here, once for the whole IPC backend
+        shells = []
+        for entity in fem_entities:
+            material = entity.material
+            assert isinstance(material, gs.materials.FEM.Cloth)
+            if material.contact_resistance is not None:
+                contact_resistance = material.contact_resistance
+            elif self.options.kappa is not None:
+                contact_resistance = self.options.kappa
+            else:
+                contact_resistance = max(1e4, material.E)
+            if isinstance(material, IPCCloth):
+                shear_modulus = material.E / 2.0 if material.shear_modulus is None else material.shear_modulus
+                bending = material.bending
+                bending_E = material.E if material.bending_E is None else material.bending_E
+                strain_limit_multiplier = material.strain_limit_multiplier
+                contact_thickness = (
+                    material.thickness if material.contact_thickness is None else material.contact_thickness
+                )
+            else:
+                shear_modulus = material.E / 2.0
+                bending = "quadratic"
+                bending_E = material.E
+                strain_limit_multiplier = 100.0
+                contact_thickness = material.thickness
+            shells.append(
+                FEMShell(
+                    pos=tensor_to_array(entity.init_positions, dtype=gs.np_float),
+                    tris=entity.elems,
+                    v_start=entity.v_start,
+                    thickness=material.thickness,
+                    rho=material.rho,
+                    E=material.E,
+                    shear_modulus=shear_modulus,
+                    bending=bending,
+                    bending_E=bending_E,
+                    strain_limit_multiplier=strain_limit_multiplier,
+                    contact_thickness=contact_thickness,
+                    contact_resistance=contact_resistance,
+                    friction_mu=material.friction_mu,
+                )
+            )
+        surface = build_fem_contact_surface(shells, self.options)
+
+        self._errno_data = CouplerErrno(sizes={ENVS: self.n_envs_})
+        self.register_errors(
+            self._errno_data.errno,
+            {
+                NEWTON_ERROR_CODE.INVALID_SOLVE_NAN: lambda: (
+                    "NaN or non-positive curvature detected in IPCCoupler Newton/PCG solve."
+                ),
+                NEWTON_ERROR_CODE.INVALID_INITIAL_STATE: lambda: (
+                    "Cloth vertex started within the contact thickness of another surface."
+                ),
+            },
+        )
+
+        self._contact_model = IPCContactModel()
+
+        dyn_state = self._rigid_solver.dyn_state if self._rigid_solver.is_active else None
+        dyn_info = self._rigid_solver.dyn_info if self._rigid_solver.is_active else None
+        self._contact_system = ContactSystem(
+            n_envs=self.n_envs_,
+            substep_dt=substep_dt,
+            n_halfplane_vertices=self._fem_solver.n_vertices,
+            surface=surface,
+            halfplanes_geom_idx=halfplanes_geom_idx,
+            dyn_state=dyn_state,
+            dyn_info=dyn_info,
+            options=self.options,
+        )
+        self._contact_system.set_model(self._contact_model)
+        rest = build_fem_shell_rest(shells)
+        self._fem_system = FEMSystem(
+            n_envs=self.n_envs_,
+            substep_dt=substep_dt,
+            fem_solver=self._fem_solver,
+            nodes_mass=rest.vertices_mass,
+            links_state=self._rigid_solver.dyn_state.links,
+            contact_state=self._contact_system.contact_state,
+            options=self.options,
+        )
+        self._newton_stages = NewtonStages()
+        self._predict_handlers = PredictHandlers()
+        self._kinematic_map_handlers = KinematicMapHandlers()
+        fem_system = self._fem_system
+        fem_system.build(
+            self._newton_stages,
+            predict_handlers=self._predict_handlers,
+            kinematic_map_handlers=self._kinematic_map_handlers,
+            contact_system=self._contact_system,
+        )
+        # Inertia writes the FEM rows first, and the registration order sets the summation order of the assembly
+        fem_state = self._fem_solver.fem_state
+        nodes = (fem_system.nodes_state, fem_system.nodes_info)
+        self._fem_inertia = FEMInertia(fem_system.segment_config, fem_state, *nodes)
+        self._fem_inertia.build(self._newton_stages)
+        for term_cls, n_elements in (
+            (BaraffWitkinMembrane, len(rest.triangles_verts_idx)),
+            (QuadraticBending, len(rest.quadratic_hinges_verts_idx)),
+            (DihedralBending, len(rest.dihedral_hinges_verts_idx)),
+        ):
+            if n_elements > 0:
+                self._fem_terms.append(term_cls(fem_system.segment_config, rest, fem_state, *nodes))
+        for term in self._fem_terms:
+            term.build(self._newton_stages, rest)
+        self._contact_system.build(self._newton_stages)
+
+        n_segments = len(self._newton_stages.dofs.items)
+        static_plan = build_static_bin_plan(self._newton_stages.assembles.static_patterns)
+        self._newton_stages.assembles.static_patterns.clear()
+        n_static_blocks = len(static_plan.blocks_idx)
+        self._newton_state = NewtonState(
+            sizes={
+                ENVS: self.n_envs_,
+                NEWTON_SEGMENTS: max(n_segments, 1),
+                STATIC_POSITIONS: len(static_plan.plan_positions),
+                STATIC_BLOCKS: n_static_blocks,
+                STATIC_BLOCKS_PLUS_ONE: n_static_blocks + 1,
+            },
+            values={
+                "info": {
+                    "max_iterations": self.options.max_iterations,
+                    "line_search_max_iterations": LINE_SEARCH_MAX_ITERATIONS,
+                    "line_search_shrink": LINE_SEARCH_SHRINK,
+                    "displacement_tol": self.options.velocity_tol * substep_dt,
+                    "pcg_max_iterations": self.options.pcg_max_iterations,
+                    "pcg_tol": self.options.pcg_tol,
+                }
+            },
+        )
+        static_bin = self._newton_state.static_bin
+        for array, values in zip(
+            (static_bin.blocks_segment_idx, static_bin.blocks_idx, static_bin.plan_offsets, static_bin.plan_positions),
+            static_plan,
+        ):
+            array.from_numpy(values)
+
+        n_fem_blocks = self.n_envs_ * self._fem_solver.n_vertices
+        init_dofs = max(3 * n_fem_blocks, 3)
+        # The contact triplets grow with the pairs found, at the capacity check before every assembly
+        self._newton_rows = grow_newton_rows(
+            init_dofs,
+            n_triplets=0,
+            n_segments=n_segments,
+            n_static_entries=self.n_envs_ * n_static_blocks,
+            newton_rows=None,
+            newton_rows_replaced=self._newton_rows_retired,
+        )
+
+        # Sync initial contact surface and run build-time ET intersection check if enabled
+        all_envs_mask = torch.ones((self.n_envs_,), dtype=torch.bool, device=gs.device)
+        self._forward_vertices(all_envs_mask)
+        if self.options.intersection_check:
+            self._check_intersections()
+
+        # Track external StateChange.GEOMETRY writes outside substep commits
+        self._envs_is_started = torch.zeros((self.n_envs_,), dtype=torch.bool, device=gs.device)
+        self._pending_geometry_mask = torch.zeros((self.n_envs_,), dtype=torch.bool, device=gs.device)
+        if self._rigid_solver.is_active:
+            self._rigid_geom_tracker = Tracker(self._rigid_solver.changelog, StateChange.GEOMETRY, follow_commits=False)
+        self._fem_geom_tracker = Tracker(self._fem_solver.changelog, StateChange.GEOMETRY, follow_commits=False)
+        self._consume_trackers()
+        self._is_built = True
+
+    def _consume_trackers(self) -> None:
+        if self._rigid_geom_tracker is not None:
+            self._rigid_geom_tracker.pull()
+        if self._fem_geom_tracker is not None:
+            self._fem_geom_tracker.pull()
+
+    def _pull_external_geometry_mask(self) -> torch.Tensor | None:
+        mask: torch.Tensor | None = None
+        all_envs = False
+        for tracker in (self._rigid_geom_tracker, self._fem_geom_tracker):
+            if tracker is None:
+                continue
+            record = tracker.pull()
+            if record is None or StateChange.GEOMETRY not in record.changes:
+                continue
+            if record.envs is None:
+                all_envs = True
+            elif not all_envs:
+                mask = record.envs.clone() if mask is None else (mask | record.envs)
+        if all_envs:
+            return torch.ones((self.n_envs_,), dtype=torch.bool, device=gs.device)
+        return mask
+
+    def _forward_vertices(self, envs_mask: torch.Tensor) -> None:
+        assert self._kinematic_map_handlers is not None
+        kernel_forward_vertices(envs_mask, self._kinematic_map_handlers)
+
+    def find_intersections(self) -> np.ndarray:
+        """Return `(env, edge, triangle)` triplets where a contact edge intersects a triangle."""
+        assert self._contact_system is not None
+        cs = self._contact_system
+        bp = cs.broad_phase
+        intersections = DOPBVHHits(sizes={DOP_HITS: cs.pairs.pt_idx.shape[0]})
+        is_complete = False
+        n_intersections = 0
+        while not is_complete:
+            query_tree_config, query_groups_tree_config = bp.take_query_configs()
+            kernel_check_intersections(cs.dynamic, intersections, cs, query_tree_config, query_groups_tree_config)
+            n_groups_hits, n_hits = (int(qd_to_numpy(hits.n_hits)) for hits in (bp.groups_hits, bp.hits))
+            n_truncated = sum(int(qd_to_numpy(hits.n_truncated)) for hits in (bp.groups_hits, bp.hits))
+            is_complete = not bp.grow(n_groups_hits, n_hits, n_sub_pt=0, n_sub_ee=0, n_truncated=n_truncated)
+            n_intersections = int(qd_to_numpy(intersections.n_hits))
+            capacity = intersections.hits_idx.shape[0]
+            if n_intersections > capacity:
+                is_complete = False
+                cs.retire(intersections)
+                intersections = DOPBVHHits(sizes={DOP_HITS: cs.grown_capacity(n_intersections, capacity)})
+        triplets = qd_to_numpy(intersections.hits_idx, copy=True)[:n_intersections]
+        cs.retire(intersections)
+        return triplets
+
+    def _check_intersections(self) -> None:
+        intersections = self.find_intersections()
+        if len(intersections) > 0:
+            i_b, i_e, i_t = (int(v) for v in intersections[0])
+            gs.raise_exception(
+                f"IPCCoupler detected {len(intersections)} edge-triangle intersection(s) before stepping "
+                f"(first in env {i_b}: contact edge {i_e} intersects contact triangle {i_t})."
+            )
+
+    def _ensure_rows_capacity(self) -> None:
+        assert (
+            self._newton_state is not None
+            and self._newton_rows is not None
+            and self._newton_stages is not None
+            and self._contact_system is not None
+        )
+        n_rows_needed = int(qd_to_numpy(self._newton_state.loops.n_rows_needed))
+        n_triplets_needed = int(qd_to_numpy(self._newton_state.loops.n_triplets_needed))
+        self._newton_rows = grow_newton_rows(
+            n_rows_needed,
+            n_triplets_needed,
+            len(self._newton_stages.dofs.items),
+            self.n_envs_ * self._newton_state.static_bin.blocks_idx.shape[0],
+            self._newton_rows,
+            self._newton_rows_retired,
+        )
+        self._contact_system.grow_blocks()
+        kernel_clear_newton_status(int(NEWTON_STATUS.ROWS_OVERFLOW), self._newton_state.loops)
+
+    def _search_with_growth(self, *, is_swept: bool) -> int:
+        assert self._newton_state is not None and self._contact_system is not None
+        status_tensor = self._newton_state.loops.status
+        while True:
+            query_tree_config, query_groups_tree_config = self._contact_system.broad_phase.take_query_configs()
+            kernel_contact_search(
+                self._contact_system.dynamic,
+                status_tensor,
+                self._contact_system,
+                query_tree_config,
+                query_groups_tree_config,
+                is_swept,
+            )
+            status = int(qd_to_numpy(status_tensor))
+            if (status & (NEWTON_STATUS.SEARCH_OVERFLOW | NEWTON_STATUS.TRUNCATED)) == 0:
+                return status
+            self._contact_system.grow_search()
+            kernel_clear_newton_status(
+                int(NEWTON_STATUS.SEARCH_OVERFLOW | NEWTON_STATUS.TRUNCATED), self._newton_state.loops
+            )
+
+    def preprocess(self, i_substep: int) -> None:
+        if not self._is_active:
+            return
+        assert self._envs_is_started is not None and self._pending_geometry_mask is not None
+        pulled_mask = self._pull_external_geometry_mask()
+        if pulled_mask is not None:
+            self._pending_geometry_mask |= pulled_mask
+        if self._pending_geometry_mask.any():
+            if (self._pending_geometry_mask & self._envs_is_started).any():
+                gs.raise_exception(
+                    "IPCCoupler prohibits external position/geometry changes after stepping has started. "
+                    "Drive bodies via forces or control targets, or call scene.reset() first."
+                )
+            self._forward_vertices(self._pending_geometry_mask)
+            self._check_intersections()
+            self._pending_geometry_mask.zero_()
+        self._envs_is_started.fill_(True)
+
+    def couple(self, i_substep: int) -> None:
+        if not self._is_active:
+            return
+        assert (
+            self._contact_system is not None
+            and self._newton_stages is not None
+            and self._predict_handlers is not None
+            and self._kinematic_map_handlers is not None
+            and self._newton_state is not None
+            and self._newton_rows is not None
+            and self._errno_data is not None
+        )
+        errno = self._errno_data.errno
+        loops = self._newton_state.loops
+        stages = self._newton_stages
+
+        # 1. Free prediction, contact surface publishing, and start-of-substep unswept contact search
+        kernel_predict(loops, self._predict_handlers, self._kinematic_map_handlers)
+        self._search_with_growth(is_swept=False)
+        self._contact_system.ensure_lagged_capacity()
+
+        # 2. Initialize Newton solve state and starting per-env energies
+        kernel_init_newton_solve(
+            self._newton_rows,
+            self._newton_state,
+            self._contact_system.dynamic,
+            stages.dofs,
+            stages.sorted_assembles,
+            stages.energies,
+            stages.terms,
+            errno,
+        )
+        status = int(qd_to_numpy(loops.status))
+        if status & NEWTON_STATUS.ROWS_OVERFLOW:
+            self._ensure_rows_capacity()
+
+        # 3. Unified Newton-PCG-CCD-LineSearch loop
+        while status & NEWTON_STATUS.RUNNING:
+            kernel_compute_newton_direction(
+                self._newton_rows,
+                self._newton_state,
+                self._contact_system.dynamic,
+                stages.dofs,
+                stages.assembles,
+                stages.sorted_assembles,
+                stages.energies,
+                stages.terms,
+                stages.kkt,
+                stages.krylov_blocks,
+                stages.line_search,
+                errno,
+            )
+            self._search_with_growth(is_swept=True)
+            kernel_line_search(
+                self._newton_rows,
+                self._newton_state,
+                self._contact_system.dynamic,
+                stages.dofs,
+                stages.sorted_assembles,
+                stages.energies,
+                stages.step_filters,
+                stages.line_search,
+                errno,
+            )
+            status = int(qd_to_numpy(loops.status))
+            # A finished solve assembles nothing more, so the lists its last swept search found need no rows
+            if status & NEWTON_STATUS.RUNNING and status & NEWTON_STATUS.ROWS_OVERFLOW:
+                self._ensure_rows_capacity()
+
+        # 4. Commit solved substep state
+        kernel_commit_newton_solve(
+            self._newton_state, self._contact_system.dynamic, stages.dofs, stages.state_evolutions, errno
+        )
+        if status & NEWTON_STATUS.FAILED_ITERATIONS:
+            gs.logger.debug("IPCCoupler Newton solve reached max_iterations without full convergence.")
+
+    def reset(self, envs_idx=None) -> None:
+        if not self._is_active:
+            return
+        assert self._envs_is_started is not None and self._pending_geometry_mask is not None
+        pulled_mask = self._pull_external_geometry_mask()
+        if pulled_mask is not None:
+            self._pending_geometry_mask |= pulled_mask
+        reset_mask = indices_to_mask(envs_idx)
+        assign_indexed_tensor(self._envs_is_started, reset_mask, False)
+        assign_indexed_tensor(self._pending_geometry_mask, reset_mask, False)
+        sync_mask = torch.zeros((self.n_envs_,), dtype=torch.bool, device=gs.device)
+        assign_indexed_tensor(sync_mask, reset_mask, True)
+        self._forward_vertices(sync_mask)
+
+    def destroy(self) -> None:
+        super().destroy()
+        if not self._is_active or self._is_dynamic_destroyed:
+            return
+        self._is_dynamic_destroyed = True
+        if self._contact_system is not None:
+            self._contact_system.destroy()
+        if self._newton_rows is not None:
+            destroy_newton_rows(self._newton_rows, self._newton_rows_retired)
+            self._newton_rows = None
+
+    @property
+    def data(self) -> Iterator[DataItem | ConfigItem]:
+        if not self._is_active:
+            return
+        # A build interrupted by an error leaves the later systems unbuilt, and their data unallocated
+        if self._errno_data is not None:
+            yield from iter_data(self, "_errno_data")
+        if self._newton_state is not None:
+            yield from iter_data(self, "_newton_state")
+        if self._fem_system is not None:
+            yield from self._fem_system.iter_fixed_data()
+        for term in self._fem_terms:
+            yield from term.iter_fixed_data()
+        if self._contact_system is not None:
+            yield from self._contact_system.iter_fixed_data()
