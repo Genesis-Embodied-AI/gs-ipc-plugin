@@ -5,7 +5,6 @@ Standalone Incremental Potential Contact (IPC) coupler plugin for
 simulation, two-way rigid and articulated robot coupling, and releasable cohesive contact (RCC) adhesion on upstream
 Quadrants without requiring `libuipc` or modifying the core engine.
 
-- **Owner:** @alanray-tech
 - **Replaces:** the scene coupler (`coupler_options`)
 - **Genesis World:** `>=1.8.0` (post-[#4262](https://github.com/Genesis-Embodied-AI/genesis-world/pull/4262))
 
