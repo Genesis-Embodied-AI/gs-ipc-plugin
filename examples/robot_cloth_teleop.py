@@ -73,7 +73,6 @@ def main():
             scene.add_entity(
                 morph=gs.morphs.Mesh(
                     pos=(0.5, 0.0, z),
-                    euler=(90.0, 0.0, 0.0),
                     file=cloth_file,
                     scale=scale,
                 ),
