@@ -1,21 +1,20 @@
 import math
 import xml.etree.ElementTree as ET
 
-import numpy as np
 import pytest
+import torch
 import trimesh
 
 import genesis as gs
-from genesis.utils.misc import qd_to_numpy, tensor_to_array
-from gs_ipc import IPCCloth, IPCElastic, IPCCouplerOptions
 from genesis.utils.mesh import create_grid
+from genesis.utils.misc import qd_to_torch
+from gs_ipc import IPCCloth, IPCCouplerOptions, IPCElastic
 
 from .utils.assertions import assert_allclose
 
 
 @pytest.fixture(scope="session")
 def small_cloth_mesh(asset_tmp_path):
-    """Small 0.2 m x 0.2 m cloth mesh (4 x 4 cells) used as a witness or test cloth."""
     path = asset_tmp_path / "ipc_small_cloth_4x4.obj"
     create_grid(size=(0.2, 0.2), n_cells=(4, 4)).export(str(path))
     return str(path)
@@ -23,7 +22,6 @@ def small_cloth_mesh(asset_tmp_path):
 
 @pytest.fixture(scope="session")
 def nonconvex_frame_mesh(asset_tmp_path):
-    """Non-convex L-shaped mesh built from two welded boxes (strictly non-convex inner corner)."""
     bar_x = trimesh.creation.box(extents=(0.24, 0.08, 0.08))
     bar_x.apply_translation((0.08, 0.0, 0.0))
     bar_y = trimesh.creation.box(extents=(0.08, 0.24, 0.08))
@@ -34,8 +32,7 @@ def nonconvex_frame_mesh(asset_tmp_path):
     return str(path)
 
 
-def _two_cube_mjcf(joint_type: str, *, fixed: bool, pos=(0.0, 0.0, 0.5), joint_range=(-0.4, 0.4), damping=0.5):
-    """Build an MJCF with two 0.1 m cubes joined by a single revolute (hinge) or prismatic (slide) joint."""
+def _build_two_cube_mjcf(joint_type: str, *, fixed: bool, pos, joint_range, damping):
     mjcf = ET.Element("mujoco", model=f"two_cube_{joint_type}")
     ET.SubElement(mjcf, "compiler", angle="radian")
     worldbody = ET.SubElement(mjcf, "worldbody")
@@ -55,11 +52,26 @@ def _two_cube_mjcf(joint_type: str, *, fixed: bool, pos=(0.0, 0.0, 0.5), joint_r
         damping=str(damping),
     )
     ET.SubElement(moving, "geom", name="moving_geom", type="box", size="0.05 0.05 0.05", mass="1.0")
-    return ET.tostring(mjcf, encoding="unicode")
+    return mjcf
 
 
-def _floating_quadruped_mjcf():
-    """Build a lightweight floating-base articulated quadruped MJCF (6 base DOFs + 8 revolute leg joints)."""
+@pytest.fixture(scope="session")
+def two_cube_revolute():
+    return _build_two_cube_mjcf("revolute", fixed=True, pos=(0.0, 0.0, 0.5), joint_range=(-0.35, 0.35), damping=0.5)
+
+
+@pytest.fixture(scope="session")
+def two_cube_prismatic():
+    return _build_two_cube_mjcf("prismatic", fixed=True, pos=(0.0, 0.0, 0.5), joint_range=(-0.12, 0.12), damping=0.5)
+
+
+@pytest.fixture(scope="session")
+def two_cube_free():
+    return _build_two_cube_mjcf("revolute", fixed=False, pos=(0.0, 0.0, 0.0), joint_range=(-0.5, 0.5), damping=1.0)
+
+
+@pytest.fixture(scope="session")
+def floating_quadruped():
     mjcf = ET.Element("mujoco", model="floating_quadruped")
     ET.SubElement(mjcf, "compiler", angle="radian")
     worldbody = ET.SubElement(mjcf, "worldbody")
@@ -91,11 +103,11 @@ def _floating_quadruped_mjcf():
             damping="0.5",
         )
         ET.SubElement(calf, "geom", type="box", size="0.015 0.015 0.08", pos="0 0 -0.08", mass="0.3")
-    return ET.tostring(mjcf, encoding="unicode")
+    return mjcf
 
 
-def _nonconvex_articulation_urdf(mesh_path: str):
-    """Build a floating two-link articulated robot using a non-convex collision mesh."""
+@pytest.fixture(scope="session")
+def nonconvex_articulation(nonconvex_frame_mesh):
     robot = ET.Element("robot", name="nonconvex_robot")
     for link_name, mass in (("link_a", "1.5"), ("link_b", "1.0")):
         link = ET.SubElement(robot, "link", name=link_name)
@@ -105,7 +117,7 @@ def _nonconvex_articulation_urdf(mesh_path: str):
         for tag in ("visual", "collision"):
             elem = ET.SubElement(link, tag)
             geom = ET.SubElement(elem, "geometry")
-            ET.SubElement(geom, "mesh", filename=mesh_path)
+            ET.SubElement(geom, "mesh", filename=nonconvex_frame_mesh)
     joint = ET.SubElement(robot, "joint", name="hinge_ab", type="revolute")
     ET.SubElement(joint, "parent", link="link_a")
     ET.SubElement(joint, "child", link="link_b")
@@ -113,26 +125,13 @@ def _nonconvex_articulation_urdf(mesh_path: str):
     ET.SubElement(joint, "axis", xyz="0 1 0")
     ET.SubElement(joint, "limit", lower="-0.8", upper="0.8", effort="50", velocity="10")
     ET.SubElement(joint, "dynamics", damping="0.5")
-    return ET.tostring(robot, encoding="unicode")
-
-
-def _add_witness_cloth(scene, mesh_path: str, pos=(5.0, 5.0, 2.0)):
-    """Add an isolated cloth entity far from the rigid scene so IPCCoupler activates RIGID_STAGE."""
-    cloth = scene.add_entity(
-        morph=gs.morphs.Mesh(
-            file=mesh_path,
-            pos=pos,
-        ),
-        material=IPCCloth(),
-    )
-    return cloth
+    return robot
 
 
 @pytest.mark.parametrize("n_envs, n_substeps", [(0, 1), (2, 1), (0, 2), (2, 2)])
 def test_objects_freefall(n_envs, n_substeps, show_viewer, small_cloth_mesh):
-    """Verify exact semi-implicit Euler freefall kinematics for cloth and dynamic rigid bodies across substeps."""
     DT = 0.002
-    GRAVITY = np.array([0.0, 0.0, -9.81], dtype=gs.np_float)
+    GRAVITY = (0.0, 0.0, -9.81)
     NUM_SUBSTEPS = 20
 
     scene = gs.Scene(
@@ -149,13 +148,16 @@ def test_objects_freefall(n_envs, n_substeps, show_viewer, small_cloth_mesh):
         coupler_options=IPCCouplerOptions(
             kappa=1e4,
         ),
+        viewer_options=gs.options.ViewerOptions(
+            camera_pos=(0.0, -2.5, 1.5),
+            camera_lookat=(0.0, 0.0, 1.0),
+        ),
         show_viewer=show_viewer,
     )
-
     cloth = scene.add_entity(
         morph=gs.morphs.Mesh(
-            file=small_cloth_mesh,
             pos=(0.0, 0.0, 1.5),
+            file=small_cloth_mesh,
         ),
         material=IPCCloth(
             E=1e5,
@@ -165,17 +167,17 @@ def test_objects_freefall(n_envs, n_substeps, show_viewer, small_cloth_mesh):
     )
     box = scene.add_entity(
         morph=gs.morphs.Box(
-            size=(0.2, 0.2, 0.2),
             pos=(0.5, 0.0, 1.0),
+            size=(0.2, 0.2, 0.2),
         ),
         material=gs.materials.Rigid(
             rho=500.0,
         ),
     )
     sphere = scene.add_entity(
-        gs.morphs.Sphere(
-            radius=0.06,
+        morph=gs.morphs.Sphere(
             pos=(-0.5, 0.0, 1.2),
+            radius=0.06,
         ),
         material=gs.materials.FEM.Elastic(
             E=1.0e5,
@@ -184,36 +186,32 @@ def test_objects_freefall(n_envs, n_substeps, show_viewer, small_cloth_mesh):
             model="stable_neohookean",
         ),
     )
-
     scene.build(n_envs=n_envs)
     assert scene.sim.substeps == n_substeps
 
-    cloth_p0 = tensor_to_array(cloth.get_verts_pos())
-    box_p0 = tensor_to_array(box.get_pos())
-    sphere_p0 = tensor_to_array(sphere.get_verts_pos())
+    cloth_p0 = cloth.get_verts_pos()
+    box_p0 = box.get_pos()
+    sphere_p0 = sphere.get_verts_pos()
 
     for _ in range(NUM_SUBSTEPS // n_substeps):
         scene.step()
 
-    expected_disp = 0.5 * GRAVITY * NUM_SUBSTEPS * (NUM_SUBSTEPS + 1) * DT**2
-    expected_vel = GRAVITY * NUM_SUBSTEPS * DT
+    gravity_t = torch.tensor(GRAVITY, dtype=gs.tc_float, device=gs.device)
+    expected_disp = 0.5 * gravity_t * NUM_SUBSTEPS * (NUM_SUBSTEPS + 1) * DT**2
+    expected_vel = gravity_t * NUM_SUBSTEPS * DT
 
-    cloth_pf = tensor_to_array(cloth.get_verts_pos())
-    box_pf = tensor_to_array(box.get_pos())
-    box_vf = tensor_to_array(box.get_vel())
-    sphere_pf = tensor_to_array(sphere.get_verts_pos())
-
-    assert_allclose(box_pf - box_p0, expected_disp, atol=1e-6)
-    assert_allclose(box_vf, expected_vel, atol=1e-5)
-    assert_allclose(cloth_pf - cloth_p0, expected_disp, atol=1e-6)
-    assert_allclose(sphere_pf - sphere_p0, expected_disp, atol=1e-6)
+    assert_allclose(box.get_pos() - box_p0, expected_disp, atol=1e-6)
+    assert_allclose(box.get_vel(), expected_vel, atol=1e-5)
+    assert_allclose(cloth.get_verts_pos() - cloth_p0, expected_disp, atol=1e-6)
+    assert_allclose(sphere.get_verts_pos() - sphere_p0, expected_disp, atol=1e-6)
 
 
 @pytest.mark.parametrize("n_envs", [0, 2])
-def test_ground_clearance_and_sliding(n_envs, show_viewer, small_cloth_mesh):
-    """Verify cloth-ground clearance scales with contact_resistance and sliding distance decreases with friction_mu."""
+@pytest.mark.parametrize("fem_kind", ["cloth", "elastic"])
+def test_ground_clearance_and_sliding(n_envs, fem_kind, show_viewer, small_cloth_mesh):
     DT = 0.01
     THICKNESS = 0.001
+    min_clearance = THICKNESS if fem_kind == "cloth" else 0.0
 
     # Part 1: vertical equilibrium clearance increases monotonically with contact_resistance
     scene_clear = gs.Scene(
@@ -224,32 +222,55 @@ def test_ground_clearance_and_sliding(n_envs, show_viewer, small_cloth_mesh):
         coupler_options=IPCCouplerOptions(
             d_hat=0.01,
         ),
+        viewer_options=gs.options.ViewerOptions(
+            camera_pos=(0.6, -0.8, 0.3),
+            camera_lookat=(0.0, 0.0, 0.05),
+        ),
         show_viewer=show_viewer,
     )
-    scene_clear.add_entity(gs.morphs.Plane())
-    cloths_clear = []
-    for y, resistance in ((-0.4, 1e2), (0.0, 1e4), (0.4, 1e6)):
-        cloths_clear.append(
+    scene_clear.add_entity(
+        gs.morphs.Plane(),
+    )
+    if fem_kind == "cloth":
+        bodies_clear = [
             scene_clear.add_entity(
                 morph=gs.morphs.Mesh(
-                    file=small_cloth_mesh,
                     pos=(0.0, y, 0.015),
+                    file=small_cloth_mesh,
                 ),
                 material=IPCCloth(
                     rho=200.0,
+                    friction_mu=0.0,
+                    contact_resistance=resistance,
                     thickness=THICKNESS,
+                ),
+            )
+            for y, resistance in ((-0.4, 1e2), (0.0, 1e4), (0.4, 1e6))
+        ]
+    else:
+        bodies_clear = [
+            scene_clear.add_entity(
+                morph=gs.morphs.Box(
+                    pos=(0.0, y, 0.04),
+                    size=(0.05, 0.05, 0.05),
+                ),
+                material=IPCElastic(
+                    E=5e4,
+                    nu=0.35,
+                    rho=1000.0,
                     friction_mu=0.0,
                     contact_resistance=resistance,
                 ),
             )
-        )
+            for y, resistance in ((-0.3, 1e3), (0.0, 1e5), (0.3, 1e7))
+        ]
     scene_clear.build(n_envs=n_envs)
     for _ in range(40):
         scene_clear.step()
 
-    clearances = np.stack([tensor_to_array(c.get_verts_pos())[..., 2].mean(axis=-1) for c in cloths_clear], axis=-1)
-    assert (clearances > THICKNESS).all()
-    assert (np.diff(clearances, axis=-1) > 1e-4).all()
+    clearances = torch.stack([body.get_verts_pos()[..., 2].amin(dim=-1) for body in bodies_clear], dim=-1)
+    assert (clearances > min_clearance).all()
+    assert (torch.diff(clearances, dim=-1) > 1e-4).all()
 
     # Part 2: tilted-gravity sliding distance strictly decreases as friction_mu increases
     scene_slide = gs.Scene(
@@ -259,44 +280,65 @@ def test_ground_clearance_and_sliding(n_envs, show_viewer, small_cloth_mesh):
         ),
         coupler_options=IPCCouplerOptions(
             d_hat=0.005,
-            kappa=1e4,
+            kappa=1e4 if fem_kind == "cloth" else 1e5,
+        ),
+        viewer_options=gs.options.ViewerOptions(
+            camera_pos=(0.8, -1.2, 0.4),
+            camera_lookat=(0.4, 0.0, 0.05),
         ),
         show_viewer=show_viewer,
     )
-    scene_slide.add_entity(gs.morphs.Plane())
-    cloths_slide = []
-    for y, mu in ((-0.4, 0.0), (0.0, 0.2), (0.4, 0.6)):
-        cloths_slide.append(
+    scene_slide.add_entity(
+        gs.morphs.Plane(),
+    )
+    if fem_kind == "cloth":
+        bodies_slide = [
             scene_slide.add_entity(
                 morph=gs.morphs.Mesh(
-                    file=small_cloth_mesh,
                     pos=(0.0, y, 0.006),
+                    file=small_cloth_mesh,
                 ),
                 material=IPCCloth(
                     rho=200.0,
+                    friction_mu=mu,
                     thickness=THICKNESS,
+                ),
+            )
+            for y, mu in ((-0.4, 0.0), (0.0, 0.2), (0.4, 0.6))
+        ]
+    else:
+        bodies_slide = [
+            scene_slide.add_entity(
+                morph=gs.morphs.Box(
+                    pos=(0.0, y, 0.035),
+                    size=(0.05, 0.05, 0.05),
+                ),
+                material=IPCElastic(
+                    E=5e4,
+                    nu=0.35,
+                    rho=1000.0,
                     friction_mu=mu,
                 ),
             )
-        )
+            for y, mu in ((-0.3, 0.0), (0.0, 0.2), (0.3, 0.6))
+        ]
     scene_slide.build(n_envs=n_envs)
     for _ in range(40):
         scene_slide.step()
 
-    final_x = np.stack([tensor_to_array(c.get_verts_pos())[..., 0].mean(axis=-1) for c in cloths_slide], axis=-1)
-    final_z = np.stack([tensor_to_array(c.get_verts_pos())[..., 2].mean(axis=-1) for c in cloths_slide], axis=-1)
-    assert (final_z > THICKNESS).all()
+    final_x = torch.stack([body.get_verts_pos()[..., 0].mean(dim=-1) for body in bodies_slide], dim=-1)
+    final_z = torch.stack([body.get_verts_pos()[..., 2].amin(dim=-1) for body in bodies_slide], dim=-1)
+    assert (final_z > min_clearance).all()
     # Lower friction slides strictly farther along +x; normal clearance stays friction-independent
-    assert (np.diff(final_x[..., ::-1], axis=-1) > 0.05).all()
-    assert_allclose(np.diff(final_z, axis=-1), 0.0, atol=5e-4)
+    assert (torch.diff(final_x.flip(-1), dim=-1) > 0.05).all()
+    assert_allclose(torch.diff(final_z, dim=-1), 0.0, atol=5e-4)
 
 
 @pytest.mark.parametrize("n_envs", [0, 2])
 @pytest.mark.parametrize("fem_kind", ["cloth", "elastic"])
 def test_momentum_conservation(n_envs, fem_kind, show_viewer, small_cloth_mesh):
-    """Verify linear momentum conservation during zero-gravity impact between a rigid box and a free FEM body."""
     DT = 0.005
-    VELOCITY = np.array([2.0, 0.0, 0.0], dtype=gs.np_float)
+    VELOCITY = (2.0, 0.0, 0.0)
     N_STEPS = 45
 
     scene = gs.Scene(
@@ -314,27 +356,26 @@ def test_momentum_conservation(n_envs, fem_kind, show_viewer, small_cloth_mesh):
         ),
         show_viewer=show_viewer,
     )
-
     if fem_kind == "cloth":
         fem = scene.add_entity(
             morph=gs.morphs.Mesh(
-                file=small_cloth_mesh,
                 pos=(0.15, 0.0, 0.3),
                 euler=(0.0, 90.0, 0.0),
+                file=small_cloth_mesh,
             ),
             material=IPCCloth(
                 E=1e5,
                 rho=500.0,
-                thickness=0.002,
                 friction_mu=0.0,
+                thickness=0.002,
                 bending="hinge",
             ),
         )
     else:
         fem = scene.add_entity(
-            gs.morphs.Sphere(
-                radius=0.05,
+            morph=gs.morphs.Sphere(
                 pos=(0.15, 0.0, 0.3),
+                radius=0.05,
             ),
             material=IPCElastic(
                 E=1e5,
@@ -343,52 +384,50 @@ def test_momentum_conservation(n_envs, fem_kind, show_viewer, small_cloth_mesh):
                 friction_mu=0.0,
             ),
         )
-
     # Rigid box launched along +x toward the center of the FEM body
     box = scene.add_entity(
         morph=gs.morphs.Box(
-            size=(0.08, 0.08, 0.08),
             pos=(0.0, 0.0, 0.3),
+            size=(0.08, 0.08, 0.08),
         ),
         material=gs.materials.Rigid(
             rho=500.0,
             coup_friction=0.0,
         ),
     )
-
     scene.build(n_envs=n_envs)
     box.set_dofs_velocity((*VELOCITY, 0.0, 0.0, 0.0))
 
-    box_mass = tensor_to_array(box.get_mass())
-    nodes_mass = qd_to_numpy(scene.sim.coupler._fem_system.nodes_info.mass)
-    momentum_0 = box_mass[..., None] * VELOCITY
+    box_mass = torch.as_tensor(box.get_mass(), dtype=gs.tc_float, device=gs.device)
+    nodes_mass = qd_to_torch(scene.sim.coupler._fem_system.nodes_info.mass)
+    velocity_t = torch.tensor(VELOCITY, dtype=gs.tc_float, device=gs.device)
+    momentum_0 = box_mass[..., None] * velocity_t
 
-    fem_prev = tensor_to_array(fem.get_verts_pos())
+    fem_prev = fem.get_verts_pos()
     total_momentum_history = []
     for _ in range(N_STEPS):
         scene.step()
-        box_vel = tensor_to_array(box.get_vel())
-        fem_pos = tensor_to_array(fem.get_verts_pos())
+        box_vel = box.get_vel()
+        fem_pos = fem.get_verts_pos()
         fem_vel = (fem_pos - fem_prev) / DT
         fem_prev = fem_pos
 
         p_rigid = box_mass[..., None] * box_vel
-        p_fem = np.sum(nodes_mass[:, None] * fem_vel, axis=-2)
+        p_fem = (nodes_mass[:, None] * fem_vel).sum(dim=-2)
         total_momentum_history.append(p_rigid + p_fem)
 
     # Impact transferred positive x momentum to the FEM body without penetration, conserving total linear momentum
-    assert (fem_prev[..., 0].mean(axis=-1) > 0.16).all()
-    assert (tensor_to_array(box.get_vel())[..., 0] < VELOCITY[0] - 0.02).all()
+    assert (fem_prev[..., 0].mean(dim=-1) > 0.16).all()
+    assert (box.get_vel()[..., 0] < VELOCITY[0] - 0.02).all()
     assert_allclose(total_momentum_history, momentum_0, atol=2e-3)
     assert len(scene.sim.coupler.find_intersections()) == 0
 
 
 @pytest.mark.parametrize("n_envs", [0, 2])
-def test_rigid_vs_ipc_parity(n_envs, show_viewer, small_cloth_mesh):
-    """Compare all position, velocity, and acceleration quantities of a floating articulated robot vs RigidSolver."""
+@pytest.mark.parametrize("model_name", ["floating_quadruped"])
+def test_rigid_vs_ipc_parity(n_envs, show_viewer, small_cloth_mesh, xml_path):
     DT = 0.005
     N_STEPS = 30
-    mjcf = _floating_quadruped_mjcf()
 
     def _run(use_ipc: bool):
         scene = gs.Scene(
@@ -400,21 +439,36 @@ def test_rigid_vs_ipc_parity(n_envs, show_viewer, small_cloth_mesh):
                 enable_collision=False,
             ),
             coupler_options=IPCCouplerOptions(kappa=1e4) if use_ipc else gs.options.LegacyCouplerOptions(),
+            viewer_options=gs.options.ViewerOptions(
+                camera_pos=(0.8, -1.0, 0.8),
+                camera_lookat=(0.0, 0.0, 0.5),
+            ),
             show_viewer=show_viewer,
         )
-        robot = scene.add_entity(gs.morphs.MJCF(file=mjcf))
+        robot = scene.add_entity(
+            gs.morphs.MJCF(
+                file=xml_path,
+            ),
+        )
         if use_ipc:
-            _add_witness_cloth(scene, small_cloth_mesh)
+            # Isolated witness cloth far from the robot activates the rigid-coupling stage
+            scene.add_entity(
+                morph=gs.morphs.Mesh(
+                    pos=(5.0, 5.0, 2.0),
+                    file=small_cloth_mesh,
+                ),
+                material=IPCCloth(),
+            )
         scene.build(n_envs=n_envs)
 
         act_dofs = list(range(6, robot.n_dofs))
         robot.set_dofs_kp([40.0] * len(act_dofs), dofs_idx_local=act_dofs)
         robot.set_dofs_kv([4.0] * len(act_dofs), dofs_idx_local=act_dofs)
 
-        rng = np.random.default_rng(42)
-        phases = rng.uniform(0.0, 2.0 * math.pi, size=len(act_dofs))
-        freqs = rng.uniform(1.0, 3.0, size=len(act_dofs))
-        amps = rng.uniform(0.2, 0.5, size=len(act_dofs))
+        gen = torch.Generator().manual_seed(42)
+        phases = torch.empty(len(act_dofs), dtype=gs.tc_float).uniform_(0.0, 2.0 * math.pi, generator=gen).to(gs.device)
+        freqs = torch.empty(len(act_dofs), dtype=gs.tc_float).uniform_(1.0, 3.0, generator=gen).to(gs.device)
+        amps = torch.empty(len(act_dofs), dtype=gs.tc_float).uniform_(0.2, 0.5, generator=gen).to(gs.device)
 
         traces = {
             key: []
@@ -431,18 +485,18 @@ def test_rigid_vs_ipc_parity(n_envs, show_viewer, small_cloth_mesh):
         }
         for i_step in range(N_STEPS):
             t = i_step * DT
-            target = amps * np.sin(2.0 * math.pi * freqs * t + phases)
+            target = amps * torch.sin(2.0 * math.pi * freqs * t + phases)
             robot.control_dofs_position(target, dofs_idx_local=act_dofs)
             scene.step()
-            traces["qpos"].append(tensor_to_array(robot.get_qpos()))
-            traces["dofs_vel"].append(tensor_to_array(robot.get_dofs_velocity()))
-            traces["dofs_acc"].append(tensor_to_array(scene.rigid_solver.get_dofs_acc()))
-            traces["links_pos"].append(tensor_to_array(robot.get_links_pos()))
-            traces["links_quat"].append(tensor_to_array(robot.get_links_quat()))
-            traces["links_vel"].append(tensor_to_array(robot.get_links_vel()))
-            traces["links_ang"].append(tensor_to_array(robot.get_links_ang()))
-            traces["links_acc"].append(tensor_to_array(robot.get_links_acc()))
-        return {k: np.stack(v, axis=0) for k, v in traces.items()}
+            traces["qpos"].append(robot.get_qpos())
+            traces["dofs_vel"].append(robot.get_dofs_velocity())
+            traces["dofs_acc"].append(scene.rigid_solver.get_dofs_acc())
+            traces["links_pos"].append(robot.get_links_pos())
+            traces["links_quat"].append(robot.get_links_quat())
+            traces["links_vel"].append(robot.get_links_vel())
+            traces["links_ang"].append(robot.get_links_ang())
+            traces["links_acc"].append(robot.get_links_acc())
+        return {k: torch.stack(v, dim=0) for k, v in traces.items()}
 
     ref = _run(use_ipc=False)
     ipc = _run(use_ipc=True)
@@ -455,14 +509,12 @@ def test_rigid_vs_ipc_parity(n_envs, show_viewer, small_cloth_mesh):
 
 
 @pytest.mark.parametrize("n_envs", [0, 2])
-@pytest.mark.parametrize("joint_type", ["revolute", "prismatic"])
-def test_single_joint_tracking_and_bounds(n_envs, joint_type, show_viewer, small_cloth_mesh):
-    """Validate sinusoidal PD tracking and bang-bang joint limit enforcement under active IPCCoupler."""
+@pytest.mark.parametrize("model_name", ["two_cube_revolute", "two_cube_prismatic"])
+def test_single_joint_tracking_and_bounds(n_envs, model_name, show_viewer, small_cloth_mesh, xml_path):
     DT = 0.01
-    LIMIT = 0.35 if joint_type == "revolute" else 0.12
     FREQ = 1.0
-    SCALE = 0.25 if joint_type == "revolute" else 0.08
-    mjcf = _two_cube_mjcf(joint_type, fixed=True, pos=(0.0, 0.0, 0.5), joint_range=(-LIMIT, LIMIT), damping=0.5)
+    is_revolute = model_name == "two_cube_revolute"
+    SCALE = 0.25 if is_revolute else 0.08
 
     # Part 1: sinusoidal PD tracking under gravity with active IPCCoupler
     scene_track = gs.Scene(
@@ -470,14 +522,33 @@ def test_single_joint_tracking_and_bounds(n_envs, joint_type, show_viewer, small
             dt=DT,
             gravity=(0.0, 0.0, -9.81),
         ),
-        coupler_options=IPCCouplerOptions(kappa=1e4),
+        coupler_options=IPCCouplerOptions(
+            kappa=1e4,
+        ),
+        viewer_options=gs.options.ViewerOptions(
+            camera_pos=(0.1, -0.8, 0.6),
+            camera_lookat=(0.05, 0.0, 0.5),
+        ),
         show_viewer=show_viewer,
     )
-    scene_track.add_entity(gs.morphs.Plane())
-    robot_track = scene_track.add_entity(gs.morphs.MJCF(file=mjcf))
-    _add_witness_cloth(scene_track, small_cloth_mesh)
+    scene_track.add_entity(
+        gs.morphs.Plane(),
+    )
+    robot_track = scene_track.add_entity(
+        gs.morphs.MJCF(
+            file=xml_path,
+        ),
+    )
+    scene_track.add_entity(
+        morph=gs.morphs.Mesh(
+            pos=(5.0, 5.0, 2.0),
+            file=small_cloth_mesh,
+        ),
+        material=IPCCloth(),
+    )
     scene_track.build(n_envs=n_envs)
 
+    limit = float(robot_track.get_dofs_limit()[1][0])
     robot_track.set_dofs_kp(500.0)
     robot_track.set_dofs_kv(50.0)
 
@@ -488,11 +559,9 @@ def test_single_joint_tracking_and_bounds(n_envs, joint_type, show_viewer, small
         target_vel = SCALE * (2.0 * math.pi * FREQ) * math.cos(2.0 * math.pi * FREQ * t)
         robot_track.control_dofs_position_velocity(target_pos, target_vel)
         scene_track.step()
-        cur_hist.append(tensor_to_array(robot_track.get_dofs_position()[..., 0]))
+        cur_hist.append(robot_track.get_dofs_position()[..., 0])
         tgt_hist.append(target_pos)
-    cur_hist = np.stack(cur_hist, axis=-1)
-    tgt_hist = np.asarray(tgt_hist)
-    assert_allclose(cur_hist, tgt_hist, atol=0.02)
+    assert_allclose(torch.stack(cur_hist, dim=-1), tgt_hist, atol=0.02)
 
     # Part 2: zero-gravity bang-bang velocity command driving into both joint bounds vs standalone RigidSolver
     def _run_bang_bang(use_ipc: bool):
@@ -505,35 +574,49 @@ def test_single_joint_tracking_and_bounds(n_envs, joint_type, show_viewer, small
                 enable_collision=False,
             ),
             coupler_options=IPCCouplerOptions(kappa=1e4) if use_ipc else gs.options.LegacyCouplerOptions(),
+            viewer_options=gs.options.ViewerOptions(
+                camera_pos=(0.1, -0.8, 0.6),
+                camera_lookat=(0.05, 0.0, 0.5),
+            ),
             show_viewer=show_viewer,
         )
-        robot = scene.add_entity(gs.morphs.MJCF(file=mjcf))
+        robot = scene.add_entity(
+            gs.morphs.MJCF(
+                file=xml_path,
+            ),
+        )
         if use_ipc:
-            _add_witness_cloth(scene, small_cloth_mesh)
+            scene.add_entity(
+                morph=gs.morphs.Mesh(
+                    pos=(5.0, 5.0, 2.0),
+                    file=small_cloth_mesh,
+                ),
+                material=IPCCloth(),
+            )
         scene.build(n_envs=n_envs)
-        robot.set_dofs_kv(5.0 if joint_type == "revolute" else 40.0)
+        robot.set_dofs_kv(5.0 if is_revolute else 40.0)
 
-        cmd = 3.0 if joint_type == "revolute" else 1.0
+        cmd = 3.0 if is_revolute else 1.0
         q_hist = []
         for i_step in range(60):
             robot.control_dofs_velocity(cmd if i_step < 30 else -cmd)
             scene.step()
-            q_hist.append(tensor_to_array(robot.get_dofs_position()[..., 0]))
-        return np.stack(q_hist, axis=-1)
+            q_hist.append(robot.get_dofs_position()[..., 0])
+        return torch.stack(q_hist, dim=-1)
 
     q_ref = _run_bang_bang(use_ipc=False)
     q_ipc = _run_bang_bang(use_ipc=True)
 
     # Joint hits both limits without exceeding them and matches standalone RigidSolver
-    assert (q_ipc.max(axis=-1) > 0.85 * LIMIT).all()
-    assert (q_ipc.min(axis=-1) < -0.85 * LIMIT).all()
-    assert (np.abs(q_ipc) <= LIMIT + 2e-2).all()
+    assert (q_ipc.amax(dim=-1) > 0.85 * limit).all()
+    assert (q_ipc.amin(dim=-1) < -0.85 * limit).all()
+    assert (q_ipc.abs() <= limit + 2e-2).all()
     assert_allclose(q_ipc, q_ref, atol=5e-4)
 
 
 @pytest.mark.parametrize("n_envs", [0, 2])
-def test_collision_delegation_stacked_articulations(n_envs, show_viewer, small_cloth_mesh):
-    """Verify stacked permuted two-cube articulations resolve rigid-rigid and rigid-ground contacts identically."""
+@pytest.mark.parametrize("model_name", ["two_cube_free"])
+def test_collision_delegation_stacked_articulations(n_envs, show_viewer, small_cloth_mesh, xml_path):
     DT = 0.01
     N_STEPS = 40
 
@@ -544,20 +627,38 @@ def test_collision_delegation_stacked_articulations(n_envs, show_viewer, small_c
                 gravity=(0.0, 0.0, -9.81),
             ),
             coupler_options=IPCCouplerOptions(kappa=1e4) if use_ipc else gs.options.LegacyCouplerOptions(),
+            viewer_options=gs.options.ViewerOptions(
+                camera_pos=(0.5, -0.8, 0.4),
+                camera_lookat=(0.05, 0.0, 0.15),
+            ),
             show_viewer=show_viewer,
         )
-        scene.add_entity(gs.morphs.Plane())
+        scene.add_entity(
+            gs.morphs.Plane(),
+        )
         # Three two-cube revolute articulations stacked vertically with permuted order/orientations to flip contact pairs
-        robots = []
-        for z, euler in ((0.06, (0.0, 0.0, 0.0)), (0.18, (0.0, 0.0, 180.0)), (0.30, (0.0, 0.0, 90.0))):
-            mjcf = _two_cube_mjcf("revolute", fixed=False, pos=(0.0, 0.0, z), joint_range=(-0.5, 0.5), damping=1.0)
-            robots.append(scene.add_entity(gs.morphs.MJCF(file=mjcf, euler=euler)))
+        robots = [
+            scene.add_entity(
+                gs.morphs.MJCF(
+                    pos=(0.0, 0.0, z),
+                    euler=euler,
+                    file=xml_path,
+                ),
+            )
+            for z, euler in ((0.06, (0.0, 0.0, 0.0)), (0.18, (0.0, 0.0, 180.0)), (0.30, (0.0, 0.0, 90.0)))
+        ]
         if use_ipc:
-            _add_witness_cloth(scene, small_cloth_mesh)
+            scene.add_entity(
+                morph=gs.morphs.Mesh(
+                    pos=(5.0, 5.0, 2.0),
+                    file=small_cloth_mesh,
+                ),
+                material=IPCCloth(),
+            )
         scene.build(n_envs=n_envs)
         for _ in range(N_STEPS):
             scene.step()
-        return [tensor_to_array(robot.get_links_pos()) for robot in robots]
+        return [robot.get_links_pos() for robot in robots]
 
     ref_pos = _run(use_ipc=False)
     ipc_pos = _run(use_ipc=True)
@@ -568,11 +669,10 @@ def test_collision_delegation_stacked_articulations(n_envs, show_viewer, small_c
 
 
 @pytest.mark.parametrize("n_envs", [0, 2])
-def test_nonconvex_mesh_contact_parity(n_envs, show_viewer, small_cloth_mesh, nonconvex_frame_mesh):
-    """Compare non-convex articulated mesh contact on the ground between IPCCoupler and standalone RigidSolver."""
+@pytest.mark.parametrize("model_name", ["nonconvex_articulation"])
+def test_nonconvex_mesh_contact_parity(n_envs, show_viewer, small_cloth_mesh, xml_path):
     DT = 0.01
     N_STEPS = 35
-    urdf = _nonconvex_articulation_urdf(nonconvex_frame_mesh)
 
     def _run(use_ipc: bool):
         scene = gs.Scene(
@@ -581,23 +681,35 @@ def test_nonconvex_mesh_contact_parity(n_envs, show_viewer, small_cloth_mesh, no
                 gravity=(0.0, 0.0, -9.81),
             ),
             coupler_options=IPCCouplerOptions(kappa=1e4) if use_ipc else gs.options.LegacyCouplerOptions(),
+            viewer_options=gs.options.ViewerOptions(
+                camera_pos=(0.5, -0.8, 0.4),
+                camera_lookat=(0.1, 0.0, 0.1),
+            ),
             show_viewer=show_viewer,
         )
-        scene.add_entity(gs.morphs.Plane())
+        scene.add_entity(
+            gs.morphs.Plane(),
+        )
         robot = scene.add_entity(
             gs.morphs.URDF(
-                file=urdf,
                 pos=(0.0, 0.0, 0.14),
                 euler=(15.0, -10.0, 0.0),
+                file=xml_path,
                 convexify=False,
-            )
+            ),
         )
         if use_ipc:
-            _add_witness_cloth(scene, small_cloth_mesh)
+            scene.add_entity(
+                morph=gs.morphs.Mesh(
+                    pos=(5.0, 5.0, 2.0),
+                    file=small_cloth_mesh,
+                ),
+                material=IPCCloth(),
+            )
         scene.build(n_envs=n_envs)
         for _ in range(N_STEPS):
             scene.step()
-        return tensor_to_array(robot.get_links_pos()), tensor_to_array(robot.get_links_quat())
+        return robot.get_links_pos(), robot.get_links_quat()
 
     ref_pos, ref_quat = _run(use_ipc=False)
     ipc_pos, ipc_quat = _run(use_ipc=True)

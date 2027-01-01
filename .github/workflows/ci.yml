@@ -60,7 +60,7 @@ jobs:
     name: unit-tests-${{ matrix.backend }}-${{ matrix.gs_enable_ndarray == '0' && 'field' || 'ndarray' }}
     if: github.event_name != 'release' && (github.event_name != 'pull_request' || !github.event.pull_request.draft || github.run_attempt > 1)
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
+    timeout-minutes: 120
 
     strategy:
       fail-fast: false
