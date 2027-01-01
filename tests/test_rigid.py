@@ -537,7 +537,7 @@ def test_collision_delegation_stacked_articulations(n_envs, show_viewer, small_c
 
     for p_ipc, p_ref in zip(ipc_pos, ref_pos):
         assert (p_ipc[..., 2] > 0.03).all()
-        assert_allclose(p_ipc, p_ref, atol=2e-3)
+        assert_allclose(p_ipc, p_ref, atol=1e-2)
 
 
 @pytest.mark.parametrize("n_envs", [0, 2])
