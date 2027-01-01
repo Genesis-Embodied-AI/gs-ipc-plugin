@@ -1,0 +1,91 @@
+name: "🐛 Bug report"
+description: Report errors or unexpected behavior
+title: "[Bug]: "
+labels: ["bug", "triage-needed"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report your bug! Before starting a new issue, make sure to read
+        [contributing guidelines](https://github.com/Genesis-Embodied-AI/gs-ipc-plugin/blob/main/CONTRIBUTING.md) and
+        [search for existing issues](https://github.com/Genesis-Embodied-AI/gs-ipc-plugin/issues).
+  - type: textarea
+    id: bug-description
+    attributes:
+      label: Bug Description
+      placeholder: |
+        A concise description of the bug, and how it blocks you in your own practical application of gs-ipc-plugin.
+        Try to isolate the issue to help the community to reproduce it easily and increase chances for a fast fix.
+    validations:
+      required: true
+  - type: textarea
+    id: steps-to-reproduce
+    attributes:
+      label: Steps to Reproduce
+      value: |
+        If possible, provide a minimal script triggering the bug with any necessary assets attached, e.g.
+        ```python
+        import genesis as gs
+        from gs_ipc import IPCCloth, IPCCouplerOptions
+
+        gs.init(precision="64")
+        scene = gs.Scene(
+            coupler_options=IPCCouplerOptions(),
+            show_viewer=False,
+        )
+        ...
+        scene.build()
+        scene.step()
+        ```
+        If a standalone script cannot be provided, paste the relevant snippet of your application code instead.
+        Beware that without a reproducer, the issue is much less likely to be resolved.
+    validations:
+      required: true
+  - type: textarea
+    id: expected-behavior
+    attributes:
+      label: Expected Behavior
+      placeholder: "A clear and concise description of what you expected to happen."
+    validations:
+      required: true
+  - type: textarea
+    id: screenshots-videos
+    attributes:
+      label: Screenshots/Videos
+      placeholder: >-
+        Required whenever applicable, e.g. for physics defects: screenshots and/or a video showing the problem.
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant log output
+      placeholder: |
+        Please copy and paste any relevant console output.
+        This will be automatically formatted into code, so no need for backticks.
+      render: shell
+  - type: textarea
+    id: desktop-device
+    attributes:
+      label: Environment
+      value: |
+        - OS: [e.g. Ubuntu 24.04, Windows 11 24H2]
+        - GPU/CPU: [e.g. A100, RTX 4090, MI300X, M4 Max, Ryzen 9950X]
+        - GPU-driver version (N/A if CPU only)
+        - CUDA / ROCm version (N/A if CPU only)
+        - Genesis World version / commit
+    validations:
+      required: true
+  - type: textarea
+    id: version
+    attributes:
+      label: Release version or Commit ID
+      placeholder: |
+        Please provide:
+         - a) **version number** of the gs-ipc-plugin release causing the issue, OR
+         - b) **SHA/hash** of the latest commit if working from git (`git rev-parse HEAD`).
+    validations:
+      required: true
+  - type: textarea
+    id: additional-context
+    attributes:
+      label: Additional Context
+      placeholder: "Add any other context about the problem here."

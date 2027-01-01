@@ -74,6 +74,10 @@ pytest                  # CPU, 64-bit precision
 pytest --backend gpu    # GPU (CUDA / AMDGPU), 64-bit precision
 pytest --vis            # with the interactive viewer
 
+python examples/objects_falling.py --vis
+python examples/robot_grasp_cube.py --vis
+python examples/robot_cloth_teleop.py
+python examples/momentum.py --vis
 python examples/tape_peel.py --vis
 python examples/tape_hang.py --vis
 python examples/tape_single_sided.py --vis

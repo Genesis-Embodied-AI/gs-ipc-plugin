@@ -1,25 +1,36 @@
+<!--
+Hi there! We expect all contributors to have read and followed the contributor guidelines:
+https://github.com/Genesis-Embodied-AI/gs-ipc-plugin/blob/main/CONTRIBUTING.md
+-->
+
 ## Description
-<!-- One bullet per change, opening with a verb in the past tense. -->
+<!--- Describe your changes in concise bullet point form. -->
 
 ## Related issue
-<!-- `Resolves <issue>` if this pull request closes the issue, `Related to <issue>` otherwise. -->
+<!--- Each pull request is required to have an issue associated with it.
+Write `Resolves <issue-url>` when this pull request fully closes it, `Related to <issue-url>` otherwise.
+Cf. https://docs.github.com/en/issues/tracking-your-work-with-issues/using-issues/linking-a-pull-request-to-an-issue -->
+
+Resolves Genesis-Embodied-AI/gs-ipc-plugin#<your-issue-number>
+
+## Motivation and context
+<!--- What use case that you encountered (fake user stories will be rejected) does your change unblock? -->
 
 ## Tests and validation
-<!-- Describe in detail how you tested and validated your changes.
+<!--- Describe in detail how you tested and validated your changes.
 Requirements:
-- The tests you ran and on what environment, including the version or commit of Genesis World.
-- A screenshot and/or video recorded from the example script when a change has a visible effect. -->
+- The tests you ran and on what environment (including Genesis World version/commit).
+- A screenshot and/or video, if changing physics or examples.
+- Performance comparison table and algorithmic complexity, if changing physics.
+- Accuracy comparison table, if changing physics. -->
 
 ```sh
 pytest ...
-python examples/...
 ```
 
-## Checklist
+## Checklist:
 
 - [ ] I, the human, have read the [CONTRIBUTING](https://github.com/Genesis-Embodied-AI/gs-ipc-plugin/blob/main/CONTRIBUTING.md) document.
-- [ ] I understand every line of this pull request and can explain it.
 - [ ] I checked all changes in this PR against the [CODING_GUIDELINES](https://github.com/Genesis-Embodied-AI/genesis-world/blob/main/CODING_GUIDELINES.md) of Genesis World.
 - [ ] I wrote the PR title and description following the contribution conventions.
 - [ ] I tested my changes and ensured that all existing tests pass.
-- [ ] The README is up to date.
