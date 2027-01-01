@@ -10,7 +10,7 @@ import quadrants as qd
 
 import genesis as gs
 from genesis.engine.couplers import Coupler
-from genesis.engine.solvers import FEM_STAGE, FEMSolver
+from genesis.engine.solvers import FEM_STAGE, RIGID_STAGE, FEMSolver, RigidSolver
 from genesis.engine.state_change import StateChange, Tracker
 from genesis.utils.data import ENVS, ConfigItem, Data, DataItem, DataKind, field, iter_data
 from genesis.utils.misc import (
@@ -47,9 +47,11 @@ from gs_ipc.options import IPCCouplerOptions
 from gs_ipc.utils import HandlerGroup
 
 from .contact_model import IPCContactModel
-from .contact_system import ContactSystem
+from .contact_system import ContactSystem, SurfacePrimitives
 from .fem_system import FEMShell, FEMSystem, build_fem_contact_surface, build_fem_shell_rest
 from .fem_terms import BaraffWitkinMembrane, DihedralBending, FEMInertia, QuadraticBending
+from .rigid_contact_proxy_system import RigidContactProxySystem, build_contact_proxies
+from .rigid_solver_adapter import RigidSolverAdapter, validate_rigid_options
 
 if TYPE_CHECKING:
     from genesis.engine.simulator import Simulator
@@ -63,6 +65,18 @@ class CouplerErrno(Data, kind=DataKind.STATE, shape=(ENVS,)):
     """Sticky per-environment error flags of the IPC coupler."""
 
     errno: qd.Tensor = field(int)
+
+
+def _concat_surface_primitives(a: SurfacePrimitives, b: SurfacePrimitives) -> SurfacePrimitives:
+    """Concatenate two contact surface primitive bundles, offsetting vertex indices of `b`."""
+    n_verts_a = len(a.vertices_body_idx)
+    index_fields = {"edges_verts_idx", "triangles_verts_idx"}
+    return SurfacePrimitives(
+        *(
+            np.concatenate((vals_a, vals_b + n_verts_a if name in index_fields else vals_b))
+            for name, vals_a, vals_b in zip(SurfacePrimitives._fields, a, b)
+        )
+    )
 
 
 @qd.data_oriented
@@ -178,6 +192,8 @@ class IPCCoupler(Coupler[IPCCouplerOptions]):
         self._fem_system: FEMSystem | None = None
         self._fem_inertia: FEMInertia | None = None
         self._fem_terms: list[BaraffWitkinMembrane | QuadraticBending | DihedralBending] = []
+        self._rigid_solver_adapter: RigidSolverAdapter | None = None
+        self._rigid_contact_proxy_system: RigidContactProxySystem | None = None
         self._contact_system: ContactSystem | None = None
         self._contact_model: IPCContactModel | None = None
         self._newton_stages: NewtonStages | None = None
@@ -194,9 +210,26 @@ class IPCCoupler(Coupler[IPCCouplerOptions]):
         """Whether the coupler is active in this scene, which holds at least one FEM shell entity."""
         return self._is_active
 
+    @property
+    def has_moving_rigid_coupling(self) -> bool:
+        """Whether moving rigid entities join the Karush-Kuhn-Tucker (KKT) solve via SE(3) contact proxies."""
+        return self._rigid_contact_proxy_system is not None and self._rigid_contact_proxy_system.has_moving_proxies
+
     def resolve_handover(self):
         has_cloth = any(isinstance(entity.material, gs.materials.FEM.Cloth) for entity in self._fem_solver.entities)
-        return {FEMSolver: FEM_STAGE.SUBSTEP_START} if has_cloth else {}
+        if not has_cloth:
+            return {}
+        handover = {FEMSolver: FEM_STAGE.SUBSTEP_START}
+        has_moving_proxies = any(
+            not link.is_fixed
+            and any(
+                geom.needs_coup and geom.type != gs.GEOM_TYPE.PLANE and len(geom.init_verts) > 0 for geom in link.geoms
+            )
+            for link in self._rigid_solver.links
+        )
+        if has_moving_proxies:
+            handover[RigidSolver] = RIGID_STAGE.CONSTRAINT_SOLVE
+        return handover
 
     @gs.assert_unbuilt
     def build(self, n_envs: int) -> None:
@@ -262,6 +295,19 @@ class IPCCoupler(Coupler[IPCCouplerOptions]):
                 )
             )
         surface = build_fem_contact_surface(shells, self.options)
+        n_fem_bodies = int(surface.vertices_body_idx.max(initial=-1)) + 1
+        contact_proxies = (
+            build_contact_proxies(self._rigid_solver, self.options, n_fem_bodies)
+            if self._rigid_solver.is_active
+            else None
+        )
+        has_proxies = contact_proxies is not None
+        has_moving_proxies = contact_proxies is not None and bool(not contact_proxies.is_fixed.all())
+        if has_moving_proxies:
+            validate_rigid_options(self._rigid_solver)
+
+        if has_proxies:
+            surface = _concat_surface_primitives(surface, contact_proxies.surface)
 
         self._errno_data = CouplerErrno(sizes={ENVS: self.n_envs_})
         self.register_errors(
@@ -272,6 +318,12 @@ class IPCCoupler(Coupler[IPCCouplerOptions]):
                 ),
                 NEWTON_ERROR_CODE.INVALID_INITIAL_STATE: lambda: (
                     "Cloth vertex started within the contact thickness of another surface."
+                ),
+                NEWTON_ERROR_CODE.INVALID_FEASIBILITY_PATH: lambda: (
+                    "Rigid contact proxy exceeded its kinematic consistency path bound."
+                ),
+                NEWTON_ERROR_CODE.SOLVE_EXHAUSTED: lambda: (
+                    "IPCCoupler Newton solve reached max_iterations without satisfying proxy consistency."
                 ),
             },
         )
@@ -301,6 +353,25 @@ class IPCCoupler(Coupler[IPCCouplerOptions]):
             contact_state=self._contact_system.contact_state,
             options=self.options,
         )
+        if has_moving_proxies:
+            self._rigid_solver_adapter = RigidSolverAdapter(
+                n_envs=self.n_envs_,
+                rigid_solver=self._rigid_solver,
+                dofs_body_idx=contact_proxies.dofs_body_idx,
+                dofs_is_measured=contact_proxies.dofs_is_measured,
+            )
+        if has_proxies:
+            self._rigid_contact_proxy_system = RigidContactProxySystem(
+                n_envs=self.n_envs_,
+                vertex_start=self._fem_solver.n_vertices,
+                contact_proxies=contact_proxies,
+                links_state=self._rigid_solver.dyn_state.links,
+                links_info=self._rigid_solver.dyn_info.links,
+                rigid_config=self._rigid_solver.rigid_config,
+                contact_state=self._contact_system.contact_state,
+                rigid_adapter=self._rigid_solver_adapter,
+                options=self.options,
+            )
         self._newton_stages = NewtonStages()
         self._predict_handlers = PredictHandlers()
         self._kinematic_map_handlers = KinematicMapHandlers()
@@ -325,6 +396,15 @@ class IPCCoupler(Coupler[IPCCouplerOptions]):
                 self._fem_terms.append(term_cls(fem_system.segment_config, rest, fem_state, *nodes))
         for term in self._fem_terms:
             term.build(self._newton_stages, rest)
+        if self._rigid_solver_adapter is not None:
+            self._rigid_solver_adapter.build(self._newton_stages)
+        if self._rigid_contact_proxy_system is not None:
+            self._rigid_contact_proxy_system.build(
+                self._newton_stages,
+                kinematic_map_handlers=self._kinematic_map_handlers,
+                contact_system=self._contact_system,
+                fem_partition_idx=fem_system.partition_idx,
+            )
         self._contact_system.build(self._newton_stages)
 
         n_segments = len(self._newton_stages.dofs.items)
@@ -358,7 +438,8 @@ class IPCCoupler(Coupler[IPCCouplerOptions]):
             array.from_numpy(values)
 
         n_fem_blocks = self.n_envs_ * self._fem_solver.n_vertices
-        init_dofs = max(3 * n_fem_blocks, 3)
+        n_proxy_blocks = 2 * self.n_envs_ * len(contact_proxies.links_idx) if has_moving_proxies else 0
+        init_dofs = max(3 * (n_fem_blocks + n_proxy_blocks), 3)
         # The contact triplets grow with the pairs found, at the capacity check before every assembly
         self._newton_rows = grow_newton_rows(
             init_dofs,
@@ -617,5 +698,9 @@ class IPCCoupler(Coupler[IPCCouplerOptions]):
             yield from self._fem_system.iter_fixed_data()
         for term in self._fem_terms:
             yield from term.iter_fixed_data()
+        if self._rigid_solver_adapter is not None:
+            yield from self._rigid_solver_adapter.iter_fixed_data()
+        if self._rigid_contact_proxy_system is not None:
+            yield from self._rigid_contact_proxy_system.iter_fixed_data()
         if self._contact_system is not None:
             yield from self._contact_system.iter_fixed_data()
