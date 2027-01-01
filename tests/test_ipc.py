@@ -1,3 +1,5 @@
+import xml.etree.ElementTree as ET
+
 import numpy as np
 import pytest
 import torch
@@ -38,6 +40,33 @@ def _export_cloth_grid(asset_tmp_path, name: str, n_side: int, span: float):
 @pytest.fixture(scope="session")
 def cloth_grid_mesh(asset_tmp_path):
     return _export_cloth_grid(asset_tmp_path, "ipc_cloth_grid", n_side=9, span=0.4)
+
+
+@pytest.fixture(scope="session")
+def parallel_gripper_mjcf():
+    mjcf = ET.Element("mujoco", model="parallel_gripper")
+    worldbody = ET.SubElement(mjcf, "worldbody")
+    base = ET.SubElement(worldbody, "body", name="base", pos="0 0 0.25")
+    for name, x_pos in (("left_finger", -0.10), ("right_finger", 0.10)):
+        finger = ET.SubElement(base, "body", name=name, pos=f"{x_pos} 0 0")
+        ET.SubElement(
+            finger,
+            "joint",
+            name=f"{name}_slide",
+            type="slide",
+            axis="1 0 0",
+            limited="true",
+            range="-0.20 0.20",
+            damping="1.0",
+        )
+        ET.SubElement(
+            finger,
+            "geom",
+            type="box",
+            size="0.02 0.14 0.04",
+            mass="1.0",
+        )
+    return ET.tostring(mjcf, encoding="unicode")
 
 
 def test_cloth_ground_contact_and_constraints(show_viewer, cloth_grid_mesh):
@@ -182,12 +211,11 @@ def test_geometry_change_tracking_and_intersection_check(show_viewer, cloth_grid
         morph=gs.morphs.Plane(),
     )
     scene.add_entity(
-        morph=gs.morphs.Mesh(
+        morph=gs.morphs.Box(
             pos=(0.0, 0.0, BOX_Z),
-            euler=(0.0, 90.0, 0.0),
-            file=mesh_path,
+            fixed=True,
+            size=(0.2, 0.2, 0.2),
         ),
-        material=IPCCloth(),
     )
     cloth = scene.add_entity(
         morph=gs.morphs.Mesh(
@@ -224,18 +252,244 @@ def test_geometry_change_tracking_and_intersection_check(show_viewer, cloth_grid
         scene.step()
 
 
-def test_plugin_registration(cloth_grid_mesh):
+def test_static_rigid_proxy_cloth_drape(show_viewer, cloth_grid_mesh):
+    N_STEPS = 30
+    BOX_Z = 0.10
+    BOX_HALF = 0.08
+    CLOTH_Z = 0.24
+
+    mesh_path, corners, center = cloth_grid_mesh
+
+    scene = gs.Scene(
+        coupler_options=IPCCouplerOptions(
+            kappa=1e4,
+        ),
+        vis_options=gs.options.VisOptions(
+            debug=True,
+        ),
+        viewer_options=gs.options.ViewerOptions(
+            camera_pos=(0.0, -0.9, 0.45),
+            camera_lookat=(0.0, 0.0, 0.15),
+        ),
+        show_viewer=show_viewer,
+    )
+    scene.add_entity(
+        morph=gs.morphs.Box(
+            pos=(0.0, 0.0, BOX_Z),
+            fixed=True,
+            size=(2.0 * BOX_HALF, 2.0 * BOX_HALF, 2.0 * BOX_HALF),
+        ),
+    )
+    cloth = scene.add_entity(
+        morph=gs.morphs.Mesh(
+            pos=(0.0, 0.0, CLOTH_Z),
+            file=mesh_path,
+        ),
+        material=IPCCloth(
+            bending="hinge",
+            bending_E=1e6,
+        ),
+    )
+    scene.build(n_envs=2)
+
+    for _ in range(N_STEPS):
+        scene.step()
+
+    pos = cloth.get_verts_pos()
+    assert torch.isfinite(pos).all()
+    # Center rests on top of the static box while outer corners drape below its top face
+    assert (pos[:, center, 2] > BOX_Z + BOX_HALF - 5e-3).all()
+    assert (pos[:, corners, 2] < BOX_Z + BOX_HALF - 0.02).all()
+    assert len(scene.sim.coupler.find_intersections()) == 0
+
+
+def test_moving_rigid_cloth_two_way_coupling(show_viewer, cloth_grid_mesh):
+    N_STEPS = 35
+    DT = 1e-2
+    GRAVITY = -9.81
+    CLOTH_Z = 0.40
+    BOX_HALF_Z = 0.06
+    BOX_Z = 0.54
+    ENV1_BOX_Z = 0.60
+
+    mesh_path, corners, _ = cloth_grid_mesh
+
+    scene = gs.Scene(
+        sim_options=gs.options.SimOptions(
+            dt=DT,
+            gravity=(0.0, 0.0, GRAVITY),
+        ),
+        coupler_options=IPCCouplerOptions(
+            kappa=1e4,
+        ),
+        vis_options=gs.options.VisOptions(
+            debug=True,
+        ),
+        viewer_options=gs.options.ViewerOptions(
+            camera_pos=(0.0, -1.0, 0.55),
+            camera_lookat=(0.0, 0.0, 0.35),
+        ),
+        show_viewer=show_viewer,
+    )
+    scene.add_entity(
+        morph=gs.morphs.Plane(),
+    )
+    cloth = scene.add_entity(
+        morph=gs.morphs.Mesh(
+            pos=(0.0, 0.0, CLOTH_Z),
+            file=mesh_path,
+        ),
+        material=IPCCloth(
+            bending="hinge",
+            bending_E=1e6,
+        ),
+    )
+    box = scene.add_entity(
+        morph=gs.morphs.Box(
+            pos=(0.0, 0.0, BOX_Z),
+            size=(2.0 * BOX_HALF_Z, 2.0 * BOX_HALF_Z, 2.0 * BOX_HALF_Z),
+        ),
+        material=gs.materials.Rigid(
+            rho=500.0,
+        ),
+    )
+    scene.build(n_envs=2)
+
+    corner_pos = cloth.get_verts_pos()[..., corners, :].clone()
+    cloth.set_vertex_constraints(
+        verts_idx_local=corners,
+        target_poss=corner_pos,
+    )
+    box.set_pos([[0.0, 0.0, ENV1_BOX_Z]], envs_idx=[1])
+
+    for _ in range(N_STEPS):
+        scene.step()
+
+    box_pos = box.get_pos()
+    cloth_pos = cloth.get_verts_pos()
+    cloth_min_z = cloth_pos[..., 2].min(dim=-1).values
+    box_bottom_z = box_pos[..., 2] - BOX_HALF_Z
+
+    assert_allclose(cloth_pos[..., corners, :], corner_pos, atol=1e-6)
+    assert (cloth_min_z < CLOTH_Z - 0.08).all()
+    # The cloth holds the box up, clear of the ground that the box reaches in free fall within the run
+    ground_clearance = scene.sim.coupler.options.d_hat
+    assert (cloth_min_z > ground_clearance).all()
+    assert (box_bottom_z > cloth_min_z).all()
+    box_pos_0 = box.get_pos(envs_idx=[0])
+    box_pos_1 = box.get_pos(envs_idx=[1])
+    assert ((box_pos_0[..., 2] - box_pos_1[..., 2]).abs() > 5e-3).all()
+    assert len(scene.sim.coupler.find_intersections()) == 0
+
+
+def test_articulated_gripper_cloth_interaction(show_viewer, cloth_grid_mesh, parallel_gripper_mjcf):
+    N_ENVS = 2
+    N_STEPS = 30
+
+    mesh_path, _, _ = cloth_grid_mesh
+
+    scene = gs.Scene(
+        coupler_options=IPCCouplerOptions(
+            kappa=1e4,
+        ),
+        vis_options=gs.options.VisOptions(
+            debug=True,
+        ),
+        viewer_options=gs.options.ViewerOptions(
+            camera_pos=(0.0, -1.0, 0.45),
+            camera_lookat=(0.0, 0.0, 0.28),
+        ),
+        show_viewer=show_viewer,
+    )
+    scene.add_entity(
+        morph=gs.morphs.Plane(),
+    )
+    gripper = scene.add_entity(
+        morph=gs.morphs.MJCF(
+            file=parallel_gripper_mjcf,
+        ),
+    )
+    cloth = scene.add_entity(
+        morph=gs.morphs.Mesh(
+            pos=(0.0, 0.0, 0.35),
+            euler=(0.0, 90.0, 0.0),
+            file=mesh_path,
+        ),
+        material=IPCCloth(
+            bending="hinge",
+            bending_E=1e6,
+        ),
+    )
+    scene.build(n_envs=N_ENVS)
+
+    init_cloth = cloth.get_verts_pos(envs_idx=[0])[0]
+    top_mask = init_cloth[:, 2] > init_cloth[:, 2].max() - 1e-4
+    top_idx = torch.nonzero(top_mask, as_tuple=False)[..., 0].tolist()
+    top_target = cloth.get_verts_pos()[:, top_idx, :].clone()
+    band_mask = (init_cloth[:, 2] >= 0.20) & (init_cloth[:, 2] <= 0.30) & (init_cloth[:, 1].abs() <= 0.14)
+    band_idx = torch.nonzero(band_mask, as_tuple=False)[..., 0].tolist()
+    cloth.set_vertex_constraints(
+        verts_idx_local=top_idx,
+        target_poss=top_target,
+    )
+
+    gripper.set_dofs_kp([200.0, 200.0])
+    gripper.set_dofs_kv([20.0, 20.0])
+    # Env 0 pushes the hanging cloth toward +x with the left finger, and env 1 pushes toward -x with the right finger
+    gripper.control_dofs_position([[0.15, 0.08], [-0.08, -0.15]])
+
+    for _ in range(N_STEPS):
+        scene.step()
+
+    cloth_pos_0 = cloth.get_verts_pos(envs_idx=[0])
+    cloth_pos_1 = cloth.get_verts_pos(envs_idx=[1])
+    left_face_x_env0 = gripper.get_link("left_finger").get_pos(envs_idx=[0])[..., 0] + 0.02
+    right_face_x_env1 = gripper.get_link("right_finger").get_pos(envs_idx=[1])[..., 0] - 0.02
+
+    assert_allclose(cloth.get_verts_pos()[:, top_idx, :], top_target, atol=1e-6)
+    assert cloth_pos_0[:, band_idx, 0].mean() > 0.02
+    assert cloth_pos_1[:, band_idx, 0].mean() < -0.02
+    assert (cloth_pos_0[:, band_idx, 0] > left_face_x_env0[:, None] - 5e-3).all()
+    assert (cloth_pos_1[:, band_idx, 0] < right_face_x_env1[:, None] + 5e-3).all()
+    assert len(scene.sim.coupler.find_intersections()) == 0
+
+
+def test_plugin_registration_and_rigid_options_validation(cloth_grid_mesh):
     mesh_path, _, _ = cloth_grid_mesh
 
     # Importing gs_ipc must not affect scenes that do not request IPCCouplerOptions
     default_scene = gs.Scene(show_viewer=False)
     assert isinstance(default_scene.sim.coupler, LegacyCoupler)
 
-    # Passing IPCCouplerOptions selects IPCCoupler, and plain gs.materials.FEM.Cloth is also accepted
+    # Passing IPCCouplerOptions selects IPCCoupler, and plain gs.materials.FEM.Cloth is also accepted.
+    # A rigid entity with needs_coup=False is excluded from IPC contact proxies.
     scene = gs.Scene(coupler_options=IPCCouplerOptions(kappa=1e4), show_viewer=False)
     assert isinstance(scene.sim.coupler, IPCCoupler)
     scene.add_entity(gs.morphs.Plane())
+    scene.add_entity(
+        morph=gs.morphs.Box(pos=(0.0, 0.0, 0.04), size=(0.1, 0.1, 0.08), fixed=True),
+        material=gs.materials.Rigid(needs_coup=False),
+    )
     cloth = scene.add_entity(gs.morphs.Mesh(pos=(0.0, 0.0, 0.08), file=mesh_path), material=gs.materials.FEM.Cloth())
     scene.build(n_envs=0)
+    assert not scene.sim.coupler.has_moving_rigid_coupling
     scene.step()
     assert torch.isfinite(cloth.get_verts_pos()).all()
+
+    # Incompatible RigidOptions are refused at build time when moving rigid bodies join the KKT solve
+    for rigid_kwargs, match in (
+        (dict(integrator=gs.integrator.implicitfast), "integrator"),
+        (dict(friction_cone=gs.friction_cone.elliptic), "friction_cone"),
+        (dict(constraint_solver=gs.constraint_solver.CG), "constraint_solver"),
+        (dict(use_hibernation=True), "use_hibernation"),
+        (dict(noslip_iterations=2), "noslip_iterations"),
+    ):
+        bad_scene = gs.Scene(
+            rigid_options=gs.options.RigidOptions(**rigid_kwargs),
+            coupler_options=IPCCouplerOptions(),
+            show_viewer=False,
+        )
+        bad_scene.add_entity(gs.morphs.Box(pos=(0.0, 0.0, 0.3), size=(0.1, 0.1, 0.1)))
+        bad_scene.add_entity(gs.morphs.Mesh(pos=(0.0, 0.0, 0.1), file=mesh_path), material=IPCCloth())
+        with pytest.raises(gs.GenesisException, match=match):
+            bad_scene.build()
