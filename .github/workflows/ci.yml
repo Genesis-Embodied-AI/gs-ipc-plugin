@@ -1,0 +1,177 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    branches:
+      - main
+  release:
+    branches:
+      - main
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      genesis_ref:
+        description: Genesis World ref (branch, tag, or commit SHA) to test against.
+        default: main
+        type: string
+
+concurrency:
+  group: >-
+    ${{ github.workflow }}-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{
+      github.head_ref || github.ref
+    }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  pre-commit:
+    name: precommit-checks
+    if: github.event_name != 'release'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install pre-commit
+        run: python -m pip install pre-commit
+
+      - name: Cache pre-commit environments
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/pre-commit
+          key: pre-commit-1|${{ env.pythonLocation }}|${{ hashFiles('.pre-commit-config.yaml') }}
+
+      - name: Run pre-commit hooks
+        run: pre-commit run --show-diff-on-failure --color=always --all-files
+
+  unit-tests:
+    name: unit-tests-${{ matrix.backend }}-${{ matrix.gs_enable_ndarray == '0' && 'field' || 'ndarray' }}
+    if: github.event_name != 'release' && (github.event_name != 'pull_request' || !github.event.pull_request.draft || github.run_attempt > 1)
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: gpu-t4-4-core
+            backend: gpu
+            gs_enable_ndarray: "1"
+            torch_index: https://download.pytorch.org/whl/cu128
+          - runner: gpu-t4-4-core
+            backend: gpu
+            gs_enable_ndarray: "0"
+            torch_index: https://download.pytorch.org/whl/cu128
+          - runner: ubuntu24-cpu-8-core
+            backend: cpu
+            gs_enable_ndarray: "1"
+            torch_index: https://download.pytorch.org/whl/cpu
+          - runner: ubuntu24-cpu-8-core
+            backend: cpu
+            gs_enable_ndarray: "0"
+            torch_index: https://download.pytorch.org/whl/cpu
+
+    env:
+      FORCE_COLOR: "1"
+      PY_COLORS: "1"
+      HF_HUB_DOWNLOAD_TIMEOUT: "60"
+      GS_HF_ASSETS_ACCEPT_DOWNLOAD: "1"
+      GS_ENABLE_NDARRAY: ${{ matrix.gs_enable_ndarray }}
+      GS_CACHE_FILE_PATH: ".cache/genesis"
+      QD_OFFLINE_CACHE: "1"
+      QD_OFFLINE_CACHE_CLEANING_POLICY: "never"
+      QD_OFFLINE_CACHE_FILE_PATH: ".cache/quadrants"
+      QD_DEBUG: "0"
+
+    steps:
+      - name: Checkout plugin
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+
+      - name: Checkout Genesis World
+        id: genesis
+        uses: actions/checkout@v7
+        with:
+          repository: Genesis-Embodied-AI/genesis-world
+          ref: ${{ inputs.genesis_ref || 'main' }}
+          path: _genesis
+          fetch-depth: 1
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v10.4.2
+        with:
+          enable-cache: false
+
+      - name: Install system dependencies
+        run: sudo apt-get update && sudo apt-get install -y libglu1-mesa libegl-mesa0 libgl1-mesa-dev
+
+      - name: Install PyTorch, Genesis World, and plugin
+        shell: bash
+        run: |
+          uv pip install --system torch --index-url "${{ matrix.torch_index }}"
+          uv pip install --system \
+              --overrides <(printf 'genesis-world @ file://%s/_genesis\n' "$GITHUB_WORKSPACE") \
+              ./_genesis -e ".[dev]"
+
+      - name: Cache compiled kernels
+        uses: actions/cache@v6
+        with:
+          path: .cache
+          key: >-
+            kernels-1-${{ runner.os }}-${{ matrix.backend }}-${{ matrix.gs_enable_ndarray }}-${{
+              steps.genesis.outputs.commit
+            }}-${{ hashFiles('gs_ipc/**/*.py') }}
+          restore-keys: |
+            kernels-1-${{ runner.os }}-${{ matrix.backend }}-${{ matrix.gs_enable_ndarray }}-${{ steps.genesis.outputs.commit }}-
+            kernels-1-${{ runner.os }}-${{ matrix.backend }}-${{ matrix.gs_enable_ndarray }}-
+
+      - name: Run unit tests
+        shell: bash
+        run: pytest -sv -ra -n auto --dist=worksteal --backend "${{ matrix.backend }}" tests/
+
+  publish-pypi:
+    name: Publish on PyPI
+    runs-on: ubuntu-24.04
+    permissions:
+      id-token: write
+    environment:
+      name: advance
+
+    if: github.event_name == 'release'
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+
+      - name: Build wheels
+        run: |
+          pip wheel --no-deps . -w wheelhouse
+
+      - name: Publish the wheels on PyPI
+        uses: pypa/gh-action-pypi-publish@v1.14.3
+        with:
+          packages-dir: wheelhouse
+          verify-metadata: true
+          attestations: true
+          print-hash: true
+          skip-existing: true

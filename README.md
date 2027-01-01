@@ -94,4 +94,3 @@ python examples/tape_single_sided.py --vis
   Incremental Potential Contact: Intersection- and Inversion-free, Large-Deformation Dynamics. *ACM Transactions on
   Graphics (SIGGRAPH)*.
 - TapeSim releasable cohesive contact (RCC) model ([arXiv:2609.28766](https://arxiv.org/abs/2609.28766)).
-- Migrated from Genesis World pull requests #4123, #4124, #4130, and #4137 by Alan Ray (@alanray-tech).

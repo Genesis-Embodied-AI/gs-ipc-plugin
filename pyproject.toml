@@ -7,15 +7,34 @@ name = "gs-ipc-plugin"
 version = "0.1.0"
 description = "Incremental Potential Contact (IPC) plugin for Genesis World"
 readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 requires-python = ">=3.12,<3.15"
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Scientific/Engineering :: Physics",
+]
 dependencies = [
     "genesis-world>=1.8.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/Genesis-Embodied-AI/gs-ipc-plugin"
+Repository = "https://github.com/Genesis-Embodied-AI/gs-ipc-plugin"
+Issues = "https://github.com/Genesis-Embodied-AI/gs-ipc-plugin/issues"
 
 [project.optional-dependencies]
 dev = [
     "pre-commit",
     "pytest>=8.2",
+    "pytest-xdist",
 ]
 
 [tool.setuptools.packages.find]
