@@ -4,6 +4,7 @@ import xml.etree.ElementTree as ET
 
 import numpy as np
 import pytest
+import quadrants as qd
 import torch
 
 import trimesh
@@ -16,9 +17,17 @@ from gs_ipc import (
     ContactRow,
     ContactTabular,
     IPCCloth,
+    IPCElastic,
     IPCRigid,
     IPCCoupler,
     IPCCouplerOptions,
+)
+from gs_ipc.materials import (
+    func_isotropic_frame_block,
+    func_stable_neohookean_energy,
+    func_stable_neohookean_hessian_frame,
+    func_stable_neohookean_pk1,
+    func_tet_deformation_gradient,
 )
 
 from .utils.assertions import assert_allclose
@@ -822,3 +831,159 @@ def test_plugin_registration_and_rigid_options_validation(cloth_grid_mesh):
         bad_scene.add_entity(gs.morphs.Mesh(pos=(0.0, 0.0, 0.1), file=mesh_path), material=IPCCloth())
         with pytest.raises(gs.GenesisException, match=match):
             bad_scene.build()
+
+
+@qd.kernel
+def _kernel_eval_snh(
+    pos: qd.types.ndarray(dtype=qd.f64, ndim=2),
+    rest_inv: qd.types.ndarray(dtype=qd.f64, ndim=2),
+    mu: float,
+    lam: float,
+    out_energy: qd.types.ndarray(dtype=qd.f64, ndim=1),
+    out_grad: qd.types.ndarray(dtype=qd.f64, ndim=1),
+    out_hess: qd.types.ndarray(dtype=qd.f64, ndim=2),
+):
+    for _ in range(1):
+        x0 = qd.Vector([pos[0, 0], pos[0, 1], pos[0, 2]])
+        x1 = qd.Vector([pos[1, 0], pos[1, 1], pos[1, 2]])
+        x2 = qd.Vector([pos[2, 0], pos[2, 1], pos[2, 2]])
+        x3 = qd.Vector([pos[3, 0], pos[3, 1], pos[3, 2]])
+        Dm_inv = qd.Matrix(
+            [
+                [rest_inv[0, 0], rest_inv[0, 1], rest_inv[0, 2]],
+                [rest_inv[1, 0], rest_inv[1, 1], rest_inv[1, 2]],
+                [rest_inv[2, 0], rest_inv[2, 1], rest_inv[2, 2]],
+            ],
+            dt=gs.qd_float,
+        )
+        F = func_tet_deformation_gradient(x0, x1, x2, x3, Dm_inv)
+        out_energy[0] = func_stable_neohookean_energy(F, mu, lam)
+        P = func_stable_neohookean_pk1(F, mu, lam)
+        U, V, Sp, cs, cd = func_stable_neohookean_hessian_frame(F, mu, lam, 1e-15, 12)
+        D1, D2, D3 = Dm_inv[0, :], Dm_inv[1, :], Dm_inv[2, :]
+        D0 = -(D1 + D2 + D3)
+        D_mat = qd.Matrix.cols([D0, D1, D2, D3])
+        Y_mat = V.transpose() @ D_mat
+        for k in qd.static(range(4)):
+            g = P @ D_mat[:, k]
+            for r in qd.static(range(3)):
+                out_grad[3 * k + r] = g[r]
+        for i in qd.static(range(4)):
+            for j in qd.static(range(4)):
+                K_hat = func_isotropic_frame_block(Sp, cs, cd, Y_mat[:, i], Y_mat[:, j])
+                K = U @ K_hat @ U.transpose()
+                for r in qd.static(range(3)):
+                    for c in qd.static(range(3)):
+                        out_hess[3 * i + r, 3 * j + c] = K[r, c]
+
+
+@pytest.mark.parametrize("E, nu", [(5e4, 0.0), (5e4, 0.35), (1e5, 0.45)])
+def test_stable_neohookean_derivatives(E, nu, tol):
+    """Verify Stable Neo-Hookean energy, PK1 gradient, and SVD-frame PSD Hessian against finite differences."""
+    X = np.array(
+        [[0.0, 0.0, 0.0], [0.1, 0.02, -0.01], [0.01, 0.12, 0.03], [-0.02, 0.01, 0.09]],
+        dtype=np.float64,
+    )
+    Dm = np.stack((X[1] - X[0], X[2] - X[0], X[3] - X[0]), axis=-1)
+    Dm_inv = np.linalg.inv(Dm)
+    mu0 = E / (2.0 * (1.0 + nu))
+    lam0 = E * nu / ((1.0 + nu) * (1.0 - 2.0 * nu))
+    mu = (4.0 / 3.0) * mu0
+    lam = lam0 + (5.0 / 6.0) * mu0
+
+    def _eval(pos):
+        e = np.zeros(1, dtype=np.float64)
+        g = np.zeros(12, dtype=np.float64)
+        H = np.zeros((12, 12), dtype=np.float64)
+        _kernel_eval_snh(pos, Dm_inv, mu, lam, e, g, H)
+        return float(e[0]), g, H
+
+    # Rest state has zero energy and zero gradient
+    e_rest, g_rest, H_rest = _eval(X)
+    assert_allclose(e_rest, 0.0, tol=tol)
+    assert_allclose(g_rest, 0.0, atol=2e-9)
+    eigs_rest = np.linalg.eigvalsh(H_rest)
+    assert eigs_rest.min() >= -1e-12 * max(eigs_rest.max(), 1.0)
+
+    # Moderate tensile deformation where the exact Hessian is PSD: gradient and Hessian match central finite differences
+    rng = np.random.default_rng(7)
+    x_def = 1.05 * X + 0.004 * rng.standard_normal((4, 3))
+    _, g_def, H_def = _eval(x_def)
+    eps = 1e-7
+    fd_g = np.zeros(12, dtype=np.float64)
+    fd_H = np.zeros((12, 12), dtype=np.float64)
+    for i in range(12):
+        xp, xm = x_def.copy(), x_def.copy()
+        xp.flat[i] += eps
+        xm.flat[i] -= eps
+        ep, gp, _ = _eval(xp)
+        em, gm, _ = _eval(xm)
+        fd_g[i] = (ep - em) / (2.0 * eps)
+        fd_H[:, i] = (gp - gm) / (2.0 * eps)
+    assert_allclose(g_def, fd_g, rtol=1e-7, atol=1e-7)
+    assert_allclose(H_def, H_def.T, atol=1e-7)
+    assert_allclose(H_def, fd_H, rtol=1e-5, atol=1e-5)
+    eigs_def = np.linalg.eigvalsh(H_def)
+    assert eigs_def.min() >= -1e-12 * max(eigs_def.max(), 1.0)
+
+    # Inverted tetrahedron: energy and gradient remain finite and projected Hessian stays PSD
+    x_inv = X.copy()
+    x_inv[3, 2] = -0.05
+    e_inv, g_inv, H_inv = _eval(x_inv)
+    assert math.isfinite(e_inv) and np.isfinite(g_inv).all() and np.isfinite(H_inv).all()
+    assert_allclose(H_inv, H_inv.T, atol=1e-7)
+    eigs_inv = np.linalg.eigvalsh(H_inv)
+    assert eigs_inv.min() >= -1e-12 * max(eigs_inv.max(), 1.0)
+
+
+def test_volumetric_fem_validation_and_contact_surface():
+    """Verify FEM.Elastic / IPCElastic validation, compact boundary mapping, and unsupported material rejection."""
+    # Plain gs.materials.FEM.Elastic() defaults to stable_neohookean under IPCCoupler
+    scene = gs.Scene(coupler_options=IPCCouplerOptions(kappa=1e5), show_viewer=False)
+    scene.add_entity(gs.morphs.Plane())
+    sphere = scene.add_entity(
+        gs.morphs.Sphere(radius=0.06, pos=(0.0, 0.0, 0.12)),
+        material=gs.materials.FEM.Elastic(E=5e4, nu=0.35, rho=1000.0),
+    )
+    scene.build(n_envs=0)
+    assert scene.sim.coupler.is_active
+    n_surface_verts = scene.sim.coupler._fem_system.nodes_info.surface_node_idx.shape[0]
+    assert 0 < n_surface_verts <= sphere.n_vertices
+    for _ in range(5):
+        scene.step()
+    assert torch.isfinite(sphere.get_verts_pos()).all()
+
+    # Explicitly requesting a non-SNH constitutive model on FEM.Elastic is rejected
+    for bad_model in ("linear", "linear_corotated"):
+        bad_scene = gs.Scene(coupler_options=IPCCouplerOptions(), show_viewer=False)
+        bad_scene.add_entity(
+            gs.morphs.Box(size=(0.05, 0.05, 0.05), pos=(0.0, 0.0, 0.1)),
+            material=gs.materials.FEM.Elastic(model=bad_model),
+        )
+        with pytest.raises(gs.GenesisException, match="stable_neohookean"):
+            bad_scene.build()
+
+    # Unsupported FEM materials (e.g. FEM.Muscle) are rejected
+    muscle_scene = gs.Scene(coupler_options=IPCCouplerOptions(), show_viewer=False)
+    muscle_scene.add_entity(
+        gs.morphs.Box(size=(0.05, 0.05, 0.05), pos=(0.0, 0.0, 0.1)),
+        material=gs.materials.FEM.Muscle(),
+    )
+    with pytest.raises(gs.GenesisException, match="FEM.Cloth and FEM.Elastic"):
+        muscle_scene.build()
+
+    # IPCElastic supports ContactTabular element binding
+    tabular = ContactTabular()
+    solid_elem, floor_elem = tabular.create("solid"), tabular.create("floor")
+    tabular.insert(solid_elem, floor_elem, friction_rate=0.4, resistance=5e4)
+    tab_scene = gs.Scene(coupler_options=IPCCouplerOptions(contact_tabular=tabular), show_viewer=False)
+    tab_scene.add_entity(gs.morphs.Plane(), material=IPCRigid(contact_element=floor_elem))
+    cube = tab_scene.add_entity(
+        gs.morphs.Box(size=(0.05, 0.05, 0.05), pos=(0.0, 0.0, 0.08)),
+        material=IPCElastic(E=5e4, nu=0.35, rho=1000.0, contact_element=solid_elem),
+    )
+    tab_scene.build(n_envs=2)
+    for _ in range(10):
+        tab_scene.step()
+    assert (cube.get_verts_pos()[..., 2] > 0.0).all()
+    assert len(tab_scene.sim.coupler.find_intersections()) == 0

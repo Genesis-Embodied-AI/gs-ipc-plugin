@@ -7,7 +7,7 @@ import trimesh
 
 import genesis as gs
 from genesis.utils.misc import qd_to_numpy, tensor_to_array
-from gs_ipc import IPCCloth, IPCCouplerOptions
+from gs_ipc import IPCCloth, IPCElastic, IPCCouplerOptions
 from genesis.utils.mesh import create_grid
 
 from .utils.assertions import assert_allclose
@@ -172,12 +172,25 @@ def test_objects_freefall(n_envs, n_substeps, show_viewer, small_cloth_mesh):
             rho=500.0,
         ),
     )
+    sphere = scene.add_entity(
+        gs.morphs.Sphere(
+            radius=0.06,
+            pos=(-0.5, 0.0, 1.2),
+        ),
+        material=gs.materials.FEM.Elastic(
+            E=1.0e5,
+            nu=0.3,
+            rho=1000.0,
+            model="stable_neohookean",
+        ),
+    )
 
     scene.build(n_envs=n_envs)
     assert scene.sim.substeps == n_substeps
 
     cloth_p0 = tensor_to_array(cloth.get_verts_pos())
     box_p0 = tensor_to_array(box.get_pos())
+    sphere_p0 = tensor_to_array(sphere.get_verts_pos())
 
     for _ in range(NUM_SUBSTEPS // n_substeps):
         scene.step()
@@ -188,10 +201,12 @@ def test_objects_freefall(n_envs, n_substeps, show_viewer, small_cloth_mesh):
     cloth_pf = tensor_to_array(cloth.get_verts_pos())
     box_pf = tensor_to_array(box.get_pos())
     box_vf = tensor_to_array(box.get_vel())
+    sphere_pf = tensor_to_array(sphere.get_verts_pos())
 
     assert_allclose(box_pf - box_p0, expected_disp, atol=1e-6)
     assert_allclose(box_vf, expected_vel, atol=1e-5)
     assert_allclose(cloth_pf - cloth_p0, expected_disp, atol=1e-6)
+    assert_allclose(sphere_pf - sphere_p0, expected_disp, atol=1e-6)
 
 
 @pytest.mark.parametrize("n_envs", [0, 2])
@@ -277,12 +292,11 @@ def test_ground_clearance_and_sliding(n_envs, show_viewer, small_cloth_mesh):
 
 
 @pytest.mark.parametrize("n_envs", [0, 2])
-def test_momentum_conservation(n_envs, show_viewer, small_cloth_mesh):
-    """Verify linear momentum conservation during zero-gravity impact between a moving rigid box and a free cloth."""
+@pytest.mark.parametrize("fem_kind", ["cloth", "elastic"])
+def test_momentum_conservation(n_envs, fem_kind, show_viewer, small_cloth_mesh):
+    """Verify linear momentum conservation during zero-gravity impact between a rigid box and a free FEM body."""
     DT = 0.005
     VELOCITY = np.array([2.0, 0.0, 0.0], dtype=gs.np_float)
-    CLOTH_RHO = 500.0
-    CLOTH_THICKNESS = 0.002
     N_STEPS = 45
 
     scene = gs.Scene(
@@ -301,23 +315,36 @@ def test_momentum_conservation(n_envs, show_viewer, small_cloth_mesh):
         show_viewer=show_viewer,
     )
 
-    # Vertical cloth sheet at x = 0.15
-    cloth = scene.add_entity(
-        morph=gs.morphs.Mesh(
-            file=small_cloth_mesh,
-            pos=(0.15, 0.0, 0.3),
-            euler=(0.0, 90.0, 0.0),
-        ),
-        material=IPCCloth(
-            E=1e5,
-            rho=CLOTH_RHO,
-            thickness=CLOTH_THICKNESS,
-            friction_mu=0.0,
-            bending="hinge",
-        ),
-    )
+    if fem_kind == "cloth":
+        fem = scene.add_entity(
+            morph=gs.morphs.Mesh(
+                file=small_cloth_mesh,
+                pos=(0.15, 0.0, 0.3),
+                euler=(0.0, 90.0, 0.0),
+            ),
+            material=IPCCloth(
+                E=1e5,
+                rho=500.0,
+                thickness=0.002,
+                friction_mu=0.0,
+                bending="hinge",
+            ),
+        )
+    else:
+        fem = scene.add_entity(
+            gs.morphs.Sphere(
+                radius=0.05,
+                pos=(0.15, 0.0, 0.3),
+            ),
+            material=IPCElastic(
+                E=1e5,
+                nu=0.3,
+                rho=500.0,
+                friction_mu=0.0,
+            ),
+        )
 
-    # Rigid box launched along +x toward the center of the cloth
+    # Rigid box launched along +x toward the center of the FEM body
     box = scene.add_entity(
         morph=gs.morphs.Box(
             size=(0.08, 0.08, 0.08),
@@ -336,21 +363,21 @@ def test_momentum_conservation(n_envs, show_viewer, small_cloth_mesh):
     nodes_mass = qd_to_numpy(scene.sim.coupler._fem_system.nodes_info.mass)
     momentum_0 = box_mass[..., None] * VELOCITY
 
-    cloth_prev = tensor_to_array(cloth.get_verts_pos())
+    fem_prev = tensor_to_array(fem.get_verts_pos())
     total_momentum_history = []
     for _ in range(N_STEPS):
         scene.step()
         box_vel = tensor_to_array(box.get_vel())
-        cloth_pos = tensor_to_array(cloth.get_verts_pos())
-        cloth_vel = (cloth_pos - cloth_prev) / DT
-        cloth_prev = cloth_pos
+        fem_pos = tensor_to_array(fem.get_verts_pos())
+        fem_vel = (fem_pos - fem_prev) / DT
+        fem_prev = fem_pos
 
         p_rigid = box_mass[..., None] * box_vel
-        p_cloth = np.sum(nodes_mass[:, None] * cloth_vel, axis=-2)
-        total_momentum_history.append(p_rigid + p_cloth)
+        p_fem = np.sum(nodes_mass[:, None] * fem_vel, axis=-2)
+        total_momentum_history.append(p_rigid + p_fem)
 
-    # Impact transferred positive x momentum to the cloth without penetration, conserving total linear momentum
-    assert (cloth_prev[..., 0].mean(axis=-1) > 0.16).all()
+    # Impact transferred positive x momentum to the FEM body without penetration, conserving total linear momentum
+    assert (fem_prev[..., 0].mean(axis=-1) > 0.16).all()
     assert (tensor_to_array(box.get_vel())[..., 0] < VELOCITY[0] - 0.02).all()
     assert_allclose(total_momentum_history, momentum_0, atol=2e-3)
     assert len(scene.sim.coupler.find_intersections()) == 0

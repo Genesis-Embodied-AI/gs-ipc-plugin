@@ -5,7 +5,7 @@ import pytest
 
 import genesis as gs
 from genesis.utils.misc import qd_to_numpy, tensor_to_array
-from gs_ipc import IPCCloth, IPCCouplerOptions
+from gs_ipc import IPCCloth, IPCElastic, IPCCouplerOptions
 from genesis.utils.mesh import create_grid
 
 from .utils.assertions import assert_allclose
@@ -329,4 +329,178 @@ def test_cloth_gravity_sag(E, rho, n_envs, show_viewer, unit_cloth_grid):
     grid = pos_prev.reshape((-1, n_side, n_side, 3))
     assert_allclose(grid[..., 2], np.flip(grid, axis=(-3, -2))[..., 2], atol=1e-6)
     assert_allclose(grid[..., 2], np.swapaxes(grid, -3, -2)[..., 2], atol=1e-6)
+    assert len(scene.sim.coupler.find_intersections()) == 0
+
+
+@pytest.mark.parametrize("n_envs", [0, 2])
+def test_robot_grasp_fem(n_envs, show_viewer):
+    """Grasp and lift a volumetric tetrahedral FEM cube using a Franka Panda articulated robot."""
+    DT = 0.01
+    BOX_POS = (0.65, 0.0, 0.03)
+
+    scene = gs.Scene(
+        sim_options=gs.options.SimOptions(
+            dt=DT,
+            gravity=(0.0, 0.0, -9.81),
+        ),
+        coupler_options=IPCCouplerOptions(
+            d_hat=0.005,
+            kappa=1e5,
+        ),
+        viewer_options=gs.options.ViewerOptions(
+            camera_pos=(2.0, 1.0, 1.0),
+            camera_lookat=(0.3, 0.0, 0.3),
+        ),
+        show_viewer=show_viewer,
+    )
+
+    scene.add_entity(
+        gs.morphs.Plane(),
+        material=gs.materials.Rigid(coup_friction=0.8),
+    )
+    franka = scene.add_entity(
+        gs.morphs.MJCF(file="xml/franka_emika_panda/panda_non_overlap.xml"),
+        material=gs.materials.Rigid(coup_friction=0.8),
+    )
+    cube = scene.add_entity(
+        gs.morphs.Box(size=(0.05, 0.05, 0.05), pos=BOX_POS),
+        material=gs.materials.FEM.Elastic(
+            E=5.0e4,
+            nu=0.45,
+            rho=1000.0,
+            friction_mu=0.5,
+            model="stable_neohookean",
+        ),
+    )
+
+    scene.build(n_envs=n_envs)
+
+    motors_dof, fingers_dof = slice(0, 7), slice(7, 9)
+    franka.set_dofs_kp([4500.0, 4500.0, 3500.0, 3500.0, 2000.0, 2000.0, 2000.0, 500.0, 500.0])
+
+    pos_0 = tensor_to_array(cube.get_verts_pos())
+    assert_allclose(pos_0.mean(axis=-2), BOX_POS, atol=1e-4)
+
+    def _run_stage(target_qpos, finger_pos, duration):
+        franka.control_dofs_position(target_qpos[motors_dof], motors_dof)
+        franka.control_dofs_position(finger_pos, fingers_dof)
+        for _ in range(int(duration / DT)):
+            scene.step()
+
+    qpos_above = [-0.9482, 0.6910, 1.2114, -1.6619, -0.6739, 1.8685, 1.1844, 0.04, 0.04]
+    franka.set_dofs_position(qpos_above)
+    franka.control_dofs_position(qpos_above)
+
+    # Lower to grasping position, close fingers, and lift the volumetric FEM cube
+    qpos_mid = [-0.8757, 0.8824, 1.0523, -1.7619, -0.8831, 2.0903, 1.2924, 0.04, 0.04]
+    _run_stage(qpos_mid, finger_pos=0.04, duration=0.5)
+
+    qpos_grasp = [-0.7711, 1.0502, 0.8850, -1.7182, -1.0210, 2.2350, 1.3489, 0.04, 0.04]
+    _run_stage(qpos_grasp, finger_pos=0.04, duration=0.5)
+
+    _run_stage(qpos_grasp, finger_pos=0.0, duration=0.15)
+
+    qpos_lift = [-0.9488, 0.6916, 1.2123, -1.6627, -0.6750, 1.8683, 1.1855, 0.0, 0.0]
+    _run_stage(qpos_lift, finger_pos=0.0, duration=0.5)
+
+    pos_f = tensor_to_array(cube.get_verts_pos())
+    assert (pos_f[..., 2] - pos_0[..., 2] >= 0.2).all()
+    finger_aabb = tensor_to_array(franka.get_link("right_finger").get_AABB())
+    assert (pos_f[..., 2] - finger_aabb[..., None, 0, 2] > 0.0).any(axis=-1).all()
+    assert len(scene.sim.coupler.find_intersections()) == 0
+
+
+@pytest.mark.parametrize("n_envs", [0, 2])
+def test_fem_elastic_ground_clearance_and_sliding(n_envs, show_viewer):
+    """Verify volumetric FEM ground clearance scales with contact_resistance and sliding decreases with friction_mu."""
+    DT = 0.01
+
+    # Part 1: equilibrium clearance increases monotonically with contact_resistance
+    scene_clear = gs.Scene(
+        sim_options=gs.options.SimOptions(dt=DT, gravity=(0.0, 0.0, -9.81)),
+        coupler_options=IPCCouplerOptions(d_hat=0.01),
+        show_viewer=show_viewer,
+    )
+    scene_clear.add_entity(gs.morphs.Plane())
+    cubes_clear = [
+        scene_clear.add_entity(
+            gs.morphs.Box(size=(0.05, 0.05, 0.05), pos=(0.0, y, 0.04)),
+            material=IPCElastic(E=5e4, nu=0.35, rho=1000.0, friction_mu=0.0, contact_resistance=resistance),
+        )
+        for y, resistance in ((-0.3, 1e3), (0.0, 1e5), (0.3, 1e7))
+    ]
+    scene_clear.build(n_envs=n_envs)
+    for _ in range(40):
+        scene_clear.step()
+
+    clearances = np.stack([tensor_to_array(c.get_verts_pos())[..., 2].min(axis=-1) for c in cubes_clear], axis=-1)
+    assert (clearances > 0.0).all()
+    assert (np.diff(clearances, axis=-1) > 1e-4).all()
+
+    # Part 2: tilted-gravity sliding distance strictly decreases as friction_mu increases
+    scene_slide = gs.Scene(
+        sim_options=gs.options.SimOptions(dt=DT, gravity=(4.0, 0.0, -10.0)),
+        coupler_options=IPCCouplerOptions(d_hat=0.005, kappa=1e5),
+        show_viewer=show_viewer,
+    )
+    scene_slide.add_entity(gs.morphs.Plane())
+    cubes_slide = [
+        scene_slide.add_entity(
+            gs.morphs.Box(size=(0.05, 0.05, 0.05), pos=(0.0, y, 0.035)),
+            material=IPCElastic(E=5e4, nu=0.35, rho=1000.0, friction_mu=mu),
+        )
+        for y, mu in ((-0.3, 0.0), (0.0, 0.2), (0.3, 0.6))
+    ]
+    scene_slide.build(n_envs=n_envs)
+    for _ in range(40):
+        scene_slide.step()
+
+    final_x = np.stack([tensor_to_array(c.get_verts_pos())[..., 0].mean(axis=-1) for c in cubes_slide], axis=-1)
+    final_z = np.stack([tensor_to_array(c.get_verts_pos())[..., 2].min(axis=-1) for c in cubes_slide], axis=-1)
+    assert (final_z > 0.0).all()
+    assert (np.diff(final_x[..., ::-1], axis=-1) > 0.05).all()
+    assert_allclose(np.diff(final_z, axis=-1), 0.0, atol=5e-4)
+
+
+@pytest.mark.parametrize("n_envs", [0, 2])
+def test_mixed_cloth_volumetric_rigid_collision(n_envs, show_viewer, unit_cloth_grid):
+    """Verify penetration-free multi-body collisions among volumetric FEM, cloth shell, and rigid bodies."""
+    DT = 0.01
+
+    scene = gs.Scene(
+        sim_options=gs.options.SimOptions(dt=DT, gravity=(0.0, 0.0, -9.81)),
+        coupler_options=IPCCouplerOptions(d_hat=0.005, kappa=1e5),
+        viewer_options=gs.options.ViewerOptions(
+            camera_pos=(0.0, -0.9, 0.4),
+            camera_lookat=(0.0, 0.0, 0.12),
+        ),
+        show_viewer=show_viewer,
+    )
+    scene.add_entity(gs.morphs.Plane())
+    # Add volumetric FEM BEFORE cloth to also validate mixed entity ordering and surface-to-node remapping
+    sphere = scene.add_entity(
+        gs.morphs.Sphere(radius=0.05, pos=(0.0, 0.0, 0.24)),
+        material=IPCElastic(E=5e4, nu=0.35, rho=1000.0, friction_mu=0.3),
+    )
+    cloth = scene.add_entity(
+        gs.morphs.Mesh(file=unit_cloth_grid, scale=0.35, pos=(0.0, 0.0, 0.13)),
+        material=IPCCloth(E=1e4, rho=200.0, thickness=0.001, friction_mu=0.3, bending="quadratic"),
+    )
+    box = scene.add_entity(
+        gs.morphs.Box(size=(0.12, 0.12, 0.08), pos=(0.0, 0.0, 0.05)),
+        material=gs.materials.Rigid(rho=500.0, coup_friction=0.3),
+    )
+
+    scene.build(n_envs=n_envs)
+    for _ in range(45):
+        scene.step()
+
+    sphere_z = tensor_to_array(sphere.get_verts_pos())[..., 2]
+    cloth_z = tensor_to_array(cloth.get_verts_pos())[..., 2]
+    box_z = tensor_to_array(box.get_pos())[..., 2]
+
+    assert (box_z > 0.03).all()
+    assert (cloth_z > 0.0).all()
+    assert (sphere_z.min(axis=-1) > cloth_z.min(axis=-1)).all()
+    assert (sphere_z.min(axis=-1) > box_z + 0.03).all()
     assert len(scene.sim.coupler.find_intersections()) == 0
