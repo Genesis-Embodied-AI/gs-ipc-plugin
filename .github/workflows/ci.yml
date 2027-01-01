@@ -8,6 +8,10 @@ on:
     types: [opened, synchronize, reopened, ready_for_review]
     branches:
       - main
+  release:
+    branches:
+      - main
+    types: [published]
   workflow_dispatch:
     inputs:
       genesis_ref:
@@ -28,6 +32,7 @@ permissions:
 jobs:
   pre-commit:
     name: precommit-checks
+    if: github.event_name != 'release'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -53,7 +58,7 @@ jobs:
 
   unit-tests:
     name: unit-tests-${{ matrix.backend }}-${{ matrix.gs_enable_ndarray == '0' && 'field' || 'ndarray' }}
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft || github.run_attempt > 1
+    if: github.event_name != 'release' && (github.event_name != 'pull_request' || !github.event.pull_request.draft || github.run_attempt > 1)
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
 
@@ -141,3 +146,32 @@ jobs:
       - name: Run unit tests
         shell: bash
         run: pytest -sv -ra -n auto --dist=worksteal --backend "${{ matrix.backend }}" tests/
+
+  publish-pypi:
+    name: Publish on PyPI
+    runs-on: ubuntu-24.04
+    permissions:
+      id-token: write
+    environment:
+      name: pypi
+
+    if: github.event_name == 'release'
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+
+      - name: Build wheels
+        run: |
+          pip wheel --no-deps . -w wheelhouse
+
+      - name: Publish the wheels on PyPI
+        uses: pypa/gh-action-pypi-publish@v1.14.3
+        with:
+          packages-dir: wheelhouse
+          verify-metadata: true
+          attestations: true
+          print-hash: true
+          skip-existing: true
