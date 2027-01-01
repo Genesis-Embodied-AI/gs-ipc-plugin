@@ -5,9 +5,10 @@ import quadrants as qd
 import genesis as gs
 from genesis.utils.data import Data, DataKind, Size, field
 
-# The digits of a pass, one byte of a key, and the keys a tile of a GPU pass ranks: 24 for each of its 256 threads
+# The digits of a pass, one byte of a key, and the keys a tile of a GPU pass ranks: 8 for each of its 256 threads
+# (sized so static shared memory stays within CUDA's 48 KB per-block limit across sm_75+ GPUs).
 RADIX_DIGITS = 256
-TILE_KEYS = 24 * 256
+TILE_KEYS = 8 * 256
 # The chunks of a CPU pass, each one counted and scattered by one thread
 CPU_CHUNKS = 256
 
@@ -69,14 +70,14 @@ def func_key_digit(i_pass: int, key, key_bits: qd.template()):
 def func_rank_warp_striped_keys(
     tid: int, digits: qd.template(), ranks: qd.template(), sh_block_prefixes: qd.template()
 ):
-    """Rank the keys of a tile by their digit, the 24 keys of every thread striped over its warp.
+    """Rank the keys of a tile by their digit, the 8 keys of every thread striped over its warp.
 
     Every thread gets the rank of each of its keys among the keys of the tile of the same digit, and the threads of the
     first 256 the number of keys of the tile of their digit, whose exclusive sum over the digits lands in
     `sh_block_prefixes`. Returns the count and the exclusive sum of the digit of the thread.
     """
     N_WARPS = qd.static(8)
-    KEYS_PER_THREAD = qd.static(24)
+    KEYS_PER_THREAD = qd.static(8)
     i_lane = gs.qd_int(qd.simt.subgroup.invocation_id())
     i_warp = tid // 32
     sh_warp_offsets = qd.simt.block.SharedArray((N_WARPS * 256,), gs.qd_int)
@@ -187,7 +188,7 @@ def func_scan_bins(sorter: DynamicRadixSortScratch):
 @qd.func(requires_top_level=True)
 def func_clear_lookback(i_pass: int, n_keys: qd.Tensor, sorter: DynamicRadixSortScratch):
     BLOCK_DIM = qd.static(256)
-    TILE = qd.static(6144)
+    TILE = qd.static(2048)
     qd.loop_config(name="radix_sort_clear_lookback", block_dim=BLOCK_DIM)
     for i_tile, tid in qd.ndrange(qd.max((n_keys[()] + TILE - 1) // TILE, 1), BLOCK_DIM):
         sorter.lookback_status[i_tile, tid] = 0
@@ -212,7 +213,7 @@ def func_onesweep_pass(
     direction.
     """
     BLOCK_DIM = qd.static(256)
-    KEYS_PER_THREAD = qd.static(24)
+    KEYS_PER_THREAD = qd.static(8)
     TILE = qd.static(BLOCK_DIM * KEYS_PER_THREAD)
     qd.loop_config(name="radix_sort_onesweep", block_dim=BLOCK_DIM)
     for _i_blk, tid in qd.ndrange(qd.max((n_keys[()] + TILE - 1) // TILE, 1), BLOCK_DIM):
