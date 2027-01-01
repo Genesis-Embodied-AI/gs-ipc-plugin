@@ -19,12 +19,14 @@ from genesis.utils.misc import (
     qd_to_numpy,
     tensor_to_array,
 )
+from gs_ipc.contact import ContactRow, ContactTabular
 from gs_ipc.ipc.dop_bvh import DOP_HITS, DOPBVHHits
-from gs_ipc.materials import IPCCloth
+from gs_ipc.materials import IPCCloth, IPCRigid
 from gs_ipc.numerics.newton import (
     NEWTON_ERROR_CODE,
     NEWTON_SEGMENTS,
     NEWTON_STATUS,
+    NewtonEnvsState,
     NewtonLoopsState,
     NewtonStages,
     NewtonState,
@@ -46,7 +48,7 @@ from gs_ipc.numerics.newton_rows import (
 from gs_ipc.options import IPCCouplerOptions
 from gs_ipc.utils import HandlerGroup
 
-from .contact_model import IPCContactModel
+from .contact_model import IPCContactModel, RCCAdhesiveContactModel
 from .contact_system import ContactSystem, SurfacePrimitives
 from .fem_system import FEMShell, FEMSystem, build_fem_contact_surface, build_fem_shell_rest
 from .fem_terms import BaraffWitkinMembrane, DihedralBending, FEMInertia, QuadraticBending
@@ -77,6 +79,56 @@ def _concat_surface_primitives(a: SurfacePrimitives, b: SurfacePrimitives) -> Su
             for name, vals_a, vals_b in zip(SurfacePrimitives._fields, a, b)
         )
     )
+
+
+def _build_auto_contact_tabular(
+    cloths_friction_mu: list[float], cloths_resistance: list[float], rigids_friction_mu: list[float], n_planes: int
+):
+    """Build the contact tabular of a scene that gives none, from the friction and contact resistance of its materials.
+
+    Each cloth entity, rigid entity and plane geom takes an element of its own. The friction of a pair is the mean of
+    those of its two sides, and its resistance the mean of those of two cloths or that of its cloth against a rigid
+    body, which has none. A plane contributes neither, its pairs taking the friction and the resistance of the cloth.
+    Returns the tabular and the elements of the cloths, of the rigid entities and of the planes.
+    """
+    n_cloths, n_rigids = len(cloths_friction_mu), len(rigids_friction_mu)
+    tabular = ContactTabular(
+        elements_name=(
+            "default",
+            *(f"cloth_{i}" for i in range(n_cloths)),
+            *(f"rigid_{i}" for i in range(n_rigids)),
+            *(f"plane_{i}" for i in range(n_planes)),
+        )
+    )
+    elements = tabular.elements
+    cloths_element = elements[1 : 1 + n_cloths]
+    rigids_element = elements[1 + n_cloths : 1 + n_cloths + n_rigids]
+    planes_element = elements[1 + n_cloths + n_rigids :]
+    # The rows are gathered first and set at once, which validates the tabular a single time. Every pair lists the
+    # element of lower id first, the cloths preceding the rigid entities and the planes.
+    rows = list(tabular.rows)
+    for i, (element, friction_mu, resistance) in enumerate(zip(cloths_element, cloths_friction_mu, cloths_resistance)):
+        for element_other, friction_mu_other, resistance_other in zip(
+            cloths_element[i:], cloths_friction_mu[i:], cloths_resistance[i:]
+        ):
+            friction_rate = 0.5 * (friction_mu + friction_mu_other)
+            resistance_pair = 0.5 * (resistance + resistance_other)
+            rows.append(
+                ContactRow(
+                    a_id=element.id, b_id=element_other.id, friction_rate=friction_rate, resistance=resistance_pair
+                )
+            )
+        for element_other, friction_mu_other in zip(rigids_element, rigids_friction_mu):
+            friction_rate = 0.5 * (friction_mu + friction_mu_other)
+            rows.append(
+                ContactRow(a_id=element.id, b_id=element_other.id, friction_rate=friction_rate, resistance=resistance)
+            )
+        for element_other in planes_element:
+            rows.append(
+                ContactRow(a_id=element.id, b_id=element_other.id, friction_rate=friction_mu, resistance=resistance)
+            )
+    tabular.rows = tuple(rows)
+    return tabular, cloths_element, rigids_element, planes_element
 
 
 @qd.data_oriented
@@ -147,6 +199,14 @@ def kernel_contact_search(
 ):
     """Run broad-phase contact search and candidate reach filtering."""
     contact_system.func_search(contact_dyn, status, query_tree_config, query_groups_tree_config, is_swept)
+
+
+@qd.kernel(graph=True)
+def kernel_evolve_contact(
+    contact_dyn: qd.RuntimeTyped, envs: NewtonEnvsState, contact_system: qd.template(), errno: qd.Tensor
+):
+    """Evolve the history of the contact model again, after its storage grew to hold the pairs of the substep."""
+    contact_system.func_evolve(envs, contact_dyn, errno)
 
 
 @qd.kernel(graph=True)
@@ -252,17 +312,64 @@ class IPCCoupler(Coupler[IPCCouplerOptions]):
         assert all(geom.is_fixed for geom in plane_geoms)
         halfplanes_geom_idx = [geom.idx for geom in plane_geoms]
 
+        # The contact elements of the entities, and the friction and resistance of every pair of elements
+        tabular = self.options.contact_tabular
+        rigid_entities = self._rigid_solver.entities
+        if tabular is None:
+            cloths_resistance = []
+            for entity in fem_entities:
+                if entity.material.contact_resistance is not None:
+                    cloths_resistance.append(entity.material.contact_resistance)
+                elif self.options.kappa is not None:
+                    cloths_resistance.append(self.options.kappa)
+                else:
+                    cloths_resistance.append(max(1e4, entity.material.E))
+            tabular, cloths_element, rigids_element, halfplanes_element = _build_auto_contact_tabular(
+                [entity.material.friction_mu for entity in fem_entities],
+                cloths_resistance,
+                [entity.material.coup_friction for entity in rigid_entities],
+                len(plane_geoms),
+            )
+        else:
+            ignored_names = {"kappa"} & self.options.model_fields_set
+            for entity in (*fem_entities, *rigid_entities):
+                ignored_names |= {
+                    "friction_mu",
+                    "coup_friction",
+                    "contact_resistance",
+                } & entity.material.model_fields_set
+            if ignored_names:
+                gs.logger.warning(
+                    "IPCCoupler takes the friction and contact resistance from 'contact_tabular', ignoring "
+                    f"{sorted(ignored_names)} set on the coupler options or the materials."
+                )
+            for entity in (*fem_entities, *rigid_entities):
+                element = entity.material.contact_element if isinstance(entity.material, (IPCCloth, IPCRigid)) else None
+                if element is not None and element not in tabular.elements:
+                    gs.raise_exception(
+                        f"The contact element '{element.name or element.id}' of entity {entity.idx} belongs to another "
+                        "tabular than 'IPCCouplerOptions.contact_tabular'."
+                    )
+            cloths_element = [
+                (entity.material.contact_element if isinstance(entity.material, IPCCloth) else None)
+                or tabular.default_element
+                for entity in fem_entities
+            ]
+            rigids_element = [
+                (entity.material.contact_element if isinstance(entity.material, IPCRigid) else None)
+                or tabular.default_element
+                for entity in rigid_entities
+            ]
+            halfplanes_element = [rigids_element[rigid_entities.index(geom.entity)] for geom in plane_geoms]
+        element_pairs = tabular.resolve()
+        element_pairs_friction_mu = np.array([[pair.friction_rate for pair in row] for row in element_pairs])
+        element_pairs_resistance = np.array([[pair.resistance for pair in row] for row in element_pairs])
+
         # The cloth material is translated into FEM shell parameters here, once for the whole IPC backend
         shells = []
-        for entity in fem_entities:
+        for entity, element in zip(fem_entities, cloths_element):
             material = entity.material
             assert isinstance(material, gs.materials.FEM.Cloth)
-            if material.contact_resistance is not None:
-                contact_resistance = material.contact_resistance
-            elif self.options.kappa is not None:
-                contact_resistance = self.options.kappa
-            else:
-                contact_resistance = max(1e4, material.E)
             if isinstance(material, IPCCloth):
                 shear_modulus = material.E / 2.0 if material.shear_modulus is None else material.shear_modulus
                 bending = material.bending
@@ -290,14 +397,14 @@ class IPCCoupler(Coupler[IPCCouplerOptions]):
                     bending_E=bending_E,
                     strain_limit_multiplier=strain_limit_multiplier,
                     contact_thickness=contact_thickness,
-                    contact_resistance=contact_resistance,
-                    friction_mu=material.friction_mu,
+                    element_idx=element.id,
                 )
             )
         surface = build_fem_contact_surface(shells, self.options)
         n_fem_bodies = int(surface.vertices_body_idx.max(initial=-1)) + 1
+        rigids_element_idx = {entity.idx: element.id for entity, element in zip(rigid_entities, rigids_element)}
         contact_proxies = (
-            build_contact_proxies(self._rigid_solver, self.options, n_fem_bodies)
+            build_contact_proxies(self._rigid_solver, rigids_element_idx, self.options, n_fem_bodies)
             if self._rigid_solver.is_active
             else None
         )
@@ -325,10 +432,20 @@ class IPCCoupler(Coupler[IPCCouplerOptions]):
                 NEWTON_ERROR_CODE.SOLVE_EXHAUSTED: lambda: (
                     "IPCCoupler Newton solve reached max_iterations without satisfying proxy consistency."
                 ),
+                NEWTON_ERROR_CODE.NON_FINITE_ADHESION_INTENSITY: lambda: (
+                    "Non-finite adhesion intensity in IPCCoupler. Check the adhesion of the contact tabular."
+                ),
             },
         )
 
-        self._contact_model = IPCContactModel()
+        n_contact_vertices = len(surface.vertices_body_idx)
+        n_contact_triangles = len(surface.triangles_verts_idx)
+        if tabular.has_adhesion:
+            self._contact_model = RCCAdhesiveContactModel(
+                self.n_envs_, n_contact_vertices, n_contact_triangles, element_pairs
+            )
+        else:
+            self._contact_model = IPCContactModel()
 
         dyn_state = self._rigid_solver.dyn_state if self._rigid_solver.is_active else None
         dyn_info = self._rigid_solver.dyn_info if self._rigid_solver.is_active else None
@@ -337,12 +454,15 @@ class IPCCoupler(Coupler[IPCCouplerOptions]):
             substep_dt=substep_dt,
             n_halfplane_vertices=self._fem_solver.n_vertices,
             surface=surface,
+            element_pairs_friction_mu=element_pairs_friction_mu,
+            element_pairs_resistance=element_pairs_resistance,
             halfplanes_geom_idx=halfplanes_geom_idx,
+            halfplanes_element_idx=[element.id for element in halfplanes_element],
             dyn_state=dyn_state,
             dyn_info=dyn_info,
+            model=self._contact_model,
             options=self.options,
         )
-        self._contact_system.set_model(self._contact_model)
         rest = build_fem_shell_rest(shells)
         self._fem_system = FEMSystem(
             n_envs=self.n_envs_,
@@ -657,6 +777,11 @@ class IPCCoupler(Coupler[IPCCouplerOptions]):
         kernel_commit_newton_solve(
             self._newton_state, self._contact_system.dynamic, stages.dofs, stages.state_evolutions, errno
         )
+        if self._contact_model.has_adhesion:
+            while self._contact_model.grow():
+                kernel_evolve_contact(
+                    self._contact_system.dynamic, self._newton_state.envs, self._contact_system, errno
+                )
         if status & NEWTON_STATUS.FAILED_ITERATIONS:
             gs.logger.debug("IPCCoupler Newton solve reached max_iterations without full convergence.")
 
@@ -673,6 +798,8 @@ class IPCCoupler(Coupler[IPCCouplerOptions]):
         sync_mask = torch.zeros((self.n_envs_,), dtype=torch.bool, device=gs.device)
         assign_indexed_tensor(sync_mask, reset_mask, True)
         self._forward_vertices(sync_mask)
+        if self._contact_model.has_adhesion:
+            self._contact_model.clear_envs(sync_mask)
 
     def destroy(self) -> None:
         super().destroy()
