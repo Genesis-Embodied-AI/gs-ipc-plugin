@@ -134,7 +134,11 @@ def grow_newton_rows(
         Registry keeping retired struct wrappers alive so their Python object identities are not reused.
     """
     if newton_rows is not None:
-        if newton_rows.dofs_env_idx.shape[0] >= n_dofs and newton_rows.matrix.triplets_row_idx.shape[0] >= n_triplets:
+        if (
+            newton_rows.dofs_env_idx.shape[0] >= n_dofs
+            and newton_rows.matrix.triplets_row_idx.shape[0] >= n_triplets
+            and newton_rows.matrix.entries_row_idx.shape[0] >= n_static_entries + n_triplets
+        ):
             return newton_rows
         # FIXME: quadrants#1074 - a launch is cached under the identity of its struct arguments, which a new struct
         # could take over from a dead one, so replaced structs stay referenced with their arrays freed.
@@ -210,24 +214,49 @@ def func_write_static_block(
 
 
 @qd.func(requires_top_level=True)
-def func_reduce_static_bin(newton_rows: NewtonRowsState, static_bin: NewtonStaticBin):
-    """Sum every static block of every environment along the plan into the leading entries of the Newton matrix."""
+def func_reduce_static_bin(
+    newton_rows: NewtonRowsState,
+    static_bin: NewtonStaticBin,
+    has_mutated_envs: qd.template() = False,
+    clean_envs_idx: qd.template() = None,
+    n_clean_envs: qd.template() = None,
+    env_dof_start: qd.template() = None,
+):
+    """Sum every static block of every clean environment along the plan into the leading entries of the Newton matrix."""
     n_blocks = static_bin.blocks_idx.shape[0]
-    n_envs = static_bin.values.shape[1]
-    for i_b, i_u in qd.ndrange(n_envs, n_blocks):
-        block = qd.Matrix.zero(gs.qd_float, 3, 3)
-        for i_plan in range(static_bin.plan_offsets[i_u], static_bin.plan_offsets[i_u + 1]):
-            i_position = static_bin.plan_positions[i_plan]
-            block = block + static_bin.values[i_position, i_b]
-        i_seg = static_bin.blocks_segment_idx[i_u]
-        dof_start = newton_rows.segments_start[i_seg]
-        n_env_dofs = (newton_rows.segments_start[i_seg + 1] - dof_start) // n_envs
-        blocks_idx = static_bin.blocks_idx[i_u]
-        i_entry = i_b * n_blocks + i_u
-        newton_rows.matrix.entries_row_idx[i_entry] = dof_start + n_env_dofs * i_b + 3 * blocks_idx[0]
-        newton_rows.matrix.entries_col_idx[i_entry] = dof_start + n_env_dofs * i_b + 3 * blocks_idx[1]
-        for i, j in qd.static(qd.ndrange(3, 3)):
-            newton_rows.matrix.entries_value[9 * i_entry + 3 * i + j] = block[i, j]
+    if qd.static(not has_mutated_envs):
+        n_envs = static_bin.values.shape[1]
+        for i_b, i_u in qd.ndrange(n_envs, n_blocks):
+            block = qd.Matrix.zero(gs.qd_float, 3, 3)
+            for i_plan in range(static_bin.plan_offsets[i_u], static_bin.plan_offsets[i_u + 1]):
+                i_position = static_bin.plan_positions[i_plan]
+                block = block + static_bin.values[i_position, i_b]
+            i_seg = static_bin.blocks_segment_idx[i_u]
+            dof_start = newton_rows.segments_start[i_seg]
+            n_env_dofs = (newton_rows.segments_start[i_seg + 1] - dof_start) // n_envs
+            blocks_idx = static_bin.blocks_idx[i_u]
+            i_entry = i_b * n_blocks + i_u
+            newton_rows.matrix.entries_row_idx[i_entry] = dof_start + n_env_dofs * i_b + 3 * blocks_idx[0]
+            newton_rows.matrix.entries_col_idx[i_entry] = dof_start + n_env_dofs * i_b + 3 * blocks_idx[1]
+            for i, j in qd.static(qd.ndrange(3, 3)):
+                newton_rows.matrix.entries_value[9 * i_entry + 3 * i + j] = block[i, j]
+    else:
+        n_clean = n_clean_envs[()]
+        for i_c, i_u in qd.ndrange(n_clean, n_blocks):
+            i_b = clean_envs_idx[i_c]
+            block = qd.Matrix.zero(gs.qd_float, 3, 3)
+            for i_plan in range(static_bin.plan_offsets[i_u], static_bin.plan_offsets[i_u + 1]):
+                i_position = static_bin.plan_positions[i_plan]
+                block = block + static_bin.values[i_position, i_b]
+            i_seg = static_bin.blocks_segment_idx[i_u]
+            dof_start = newton_rows.segments_start[i_seg]
+            env_start = env_dof_start[i_b]
+            blocks_idx = static_bin.blocks_idx[i_u]
+            i_entry = i_c * n_blocks + i_u
+            newton_rows.matrix.entries_row_idx[i_entry] = dof_start + env_start + 3 * blocks_idx[0]
+            newton_rows.matrix.entries_col_idx[i_entry] = dof_start + env_start + 3 * blocks_idx[1]
+            for i, j in qd.static(qd.ndrange(3, 3)):
+                newton_rows.matrix.entries_value[9 * i_entry + 3 * i + j] = block[i, j]
 
 
 @qd.func(requires_top_level=True)

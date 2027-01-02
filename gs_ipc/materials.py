@@ -3,6 +3,8 @@
 import math
 from typing import Annotated, Literal
 
+from pydantic import StrictBool
+
 import quadrants as qd
 
 import genesis as gs
@@ -55,6 +57,12 @@ class IPCCloth(gs.materials.FEM.Cloth):
         The contact element of the entities of this material in ``IPCCouplerOptions.contact_tabular``, which
         sets their friction, contact stiffness and adhesion against every other element. If None, the default element
         of the tabular. Defaults to None.
+    mutable_topology : bool, optional
+        Whether each environment may change the topology of the entities of this material on its own (cut, split or
+        refine their triangles) and reset them back to their original mesh while simulating. The environments whose
+        topology changed cost extra memory and step more slowly, while the others keep sharing the original mesh at no
+        extra cost. If False, every environment keeps the original mesh for the whole simulation, at no extra cost.
+        Defaults to False.
     """
 
     shear_modulus: PositiveFloat | None = None
@@ -64,6 +72,7 @@ class IPCCloth(gs.materials.FEM.Cloth):
     contact_thickness: NonNegativeFloat | None = None
     friction_mu: NonNegativeFloat = 0.05
     contact_element: ContactElement | None = None
+    mutable_topology: StrictBool = False
 
 
 class IPCElastic(gs.materials.FEM.Elastic):

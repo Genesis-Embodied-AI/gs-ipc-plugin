@@ -67,6 +67,14 @@ class NEWTON_STATUS(IntFlag):
     FAILED_ITERATIONS = 16
 
 
+class FEM_DYNAMIC_MODE(IntEnum):
+    """Compile-time layout of the `dynamic` argument passed into FEM and Newton-bin kernels."""
+
+    STATIC = 0
+    STANDALONE_COW = 1
+    COMBINED_COW = 2
+
+
 class DofSegmentConfig(Config):
     """Index of the DOF segment of a handler in the Newton rows, keying the kernels that read its rows."""
 
@@ -139,44 +147,48 @@ class NewtonState(Data, kind=DataKind.STATE):
 class DofHandlers(HandlerGroup):
     """Handlers owning degrees of freedom (row-based or matrix-free) in the Newton solve."""
 
+    def __init__(self) -> None:
+        super().__init__()
+        self.fem_dynamic_mode: int = FEM_DYNAMIC_MODE.STATIC
+
     @qd.func
-    def func_accumulate_rows(self, loops: NewtonLoopsState) -> int:
+    def func_accumulate_rows(self, loops: NewtonLoopsState, dynamic: qd.RuntimeTyped) -> int:
         n_rows_total = gs.qd_int(0)
         for i_seg, handler in qd.static(enumerate(self.items)):
-            n_rows = handler.func_count_rows()
+            n_rows = handler.func_count_rows(dynamic)
             loops.segments_n_rows[i_seg] = n_rows
             n_rows_total = n_rows_total + n_rows
         return n_rows_total
 
     @qd.func(requires_top_level=True)
-    def func_init_solve(self, envs: NewtonEnvsState):
+    def func_init_solve(self, envs: NewtonEnvsState, dynamic: qd.RuntimeTyped):
         for handler in qd.static(self.items):
-            handler.func_init_solve(envs)
+            handler.func_init_solve(envs, dynamic)
 
     @qd.func(requires_top_level=True)
-    def func_derive_solve_scope(self, newton_rows: NewtonRowsState, envs: NewtonEnvsState):
+    def func_derive_solve_scope(self, newton_rows: NewtonRowsState, envs: NewtonEnvsState, dynamic: qd.RuntimeTyped):
         for handler in qd.static(self.items):
-            handler.func_derive_solve_scope(newton_rows, envs)
+            handler.func_derive_solve_scope(newton_rows, envs, dynamic)
 
     @qd.func(requires_top_level=True)
-    def func_retrieve_solution(self, newton_rows: NewtonRowsState, envs: NewtonEnvsState):
+    def func_retrieve_solution(self, newton_rows: NewtonRowsState, envs: NewtonEnvsState, dynamic: qd.RuntimeTyped):
         for handler in qd.static(self.items):
-            handler.func_retrieve_solution(newton_rows, envs)
+            handler.func_retrieve_solution(newton_rows, envs, dynamic)
 
     @qd.func(requires_top_level=True)
-    def func_scale_direction(self, envs_mask: qd.Tensor, scale: qd.Tensor):
+    def func_scale_direction(self, envs_mask: qd.Tensor, scale: qd.Tensor, dynamic: qd.RuntimeTyped):
         for handler in qd.static(self.items):
-            handler.func_scale_direction(envs_mask, scale)
+            handler.func_scale_direction(envs_mask, scale, dynamic)
 
     @qd.func(requires_top_level=True)
-    def func_step_forward(self, envs_mask: qd.Tensor, alpha: qd.Tensor, errno: qd.Tensor):
+    def func_step_forward(self, envs_mask: qd.Tensor, alpha: qd.Tensor, errno: qd.Tensor, dynamic: qd.RuntimeTyped):
         for handler in qd.static(self.items):
-            handler.func_step_forward(envs_mask, alpha, errno)
+            handler.func_step_forward(envs_mask, alpha, errno, dynamic)
 
     @qd.func(requires_top_level=True)
-    def func_commit_solve(self, envs: NewtonEnvsState, errno: qd.Tensor):
+    def func_commit_solve(self, envs: NewtonEnvsState, errno: qd.Tensor, dynamic: qd.RuntimeTyped):
         for handler in qd.static(self.items):
-            handler.func_commit_solve(envs, errno)
+            handler.func_commit_solve(envs, errno, dynamic)
 
 
 @qd.data_oriented
@@ -199,10 +211,16 @@ class AssembleHandlers(HandlerGroup):
         return super().add(item)
 
     @qd.func(requires_top_level=True)
-    def func_assemble(self, newton_rows: NewtonRowsState, static_bin: NewtonStaticBin, envs: NewtonEnvsState):
+    def func_assemble(
+        self,
+        newton_rows: NewtonRowsState,
+        static_bin: NewtonStaticBin,
+        envs: NewtonEnvsState,
+        dynamic: qd.RuntimeTyped,
+    ):
         i_position = gs.qd_int(0)
         for handler in qd.static(self.items):
-            handler.func_assemble(i_position, newton_rows, static_bin, envs)
+            handler.func_assemble(i_position, newton_rows, static_bin, envs, dynamic)
             i_position = i_position + handler.func_count_positions()
 
 
@@ -265,9 +283,9 @@ class TermHandlers(HandlerGroup):
             handler.func_init_solve(dynamic, errno)
 
     @qd.func(requires_top_level=True)
-    def func_adapt_parameters(self, envs: NewtonEnvsState):
+    def func_adapt_parameters(self, envs: NewtonEnvsState, dynamic: qd.RuntimeTyped):
         for handler in qd.static(self.items):
-            handler.func_adapt_parameters(envs)
+            handler.func_adapt_parameters(envs, dynamic)
 
 
 @qd.data_oriented
@@ -350,9 +368,9 @@ class LineSearchHandlers(HandlerGroup):
             handler.func_reset_energy_penalty(envs_mask)
 
     @qd.func(requires_top_level=True)
-    def func_limit_direction(self, envs: NewtonEnvsState, dof_handlers: qd.template()):
+    def func_limit_direction(self, envs: NewtonEnvsState, dof_handlers: qd.template(), dynamic: qd.RuntimeTyped):
         for handler in qd.static(self.items):
-            handler.func_limit_direction(envs, dof_handlers)
+            handler.func_limit_direction(envs, dof_handlers, dynamic)
 
     @qd.func(requires_top_level=True)
     def func_probe_merit(self, newton_rows: NewtonRowsState, envs: NewtonEnvsState, loops: NewtonLoopsState):
@@ -417,7 +435,7 @@ def func_check_newton_rows(
     for _ in range(1):
         for i_seg in range(newton_state.loops.segments_n_rows.shape[0]):
             newton_state.loops.segments_n_rows[i_seg] = 0
-        n_dofs_total = dof_handlers.func_accumulate_rows(newton_state.loops)
+        n_dofs_total = dof_handlers.func_accumulate_rows(newton_state.loops, dynamic)
         n_triplets_total = sorted_assemble_handlers.func_count(dynamic, is_bound=True)
         newton_state.loops.n_rows_needed[()] = n_dofs_total
         newton_state.loops.n_triplets_needed[()] = n_triplets_total
@@ -617,7 +635,7 @@ def kernel_init_newton_solve(
         newton_state.envs.is_energy_dirty[i_b] = False
         if is_active:
             qd.atomic_max(newton_state.loops.is_newton_running[()], 1)
-    dof_handlers.func_init_solve(newton_state.envs)
+    dof_handlers.func_init_solve(newton_state.envs, dynamic)
     energy_handlers.func_eval_energy(newton_state.envs.energy_start, newton_state.envs.is_active, dynamic)
     for _ in range(1):
         newton_state.loops.status[()] = qd.select(
@@ -649,7 +667,7 @@ def kernel_compute_newton_direction(
     """
     for i_b in range(newton_state.envs.is_active.shape[0]):
         newton_state.envs.is_energy_dirty[i_b] = False
-    term_handlers.func_adapt_parameters(newton_state.envs)
+    term_handlers.func_adapt_parameters(newton_state.envs, dynamic)
     for i_b in range(newton_state.envs.is_active.shape[0]):
         if newton_state.envs.is_energy_dirty[i_b]:
             newton_state.envs.energy_start[i_b] = 0.0
@@ -662,18 +680,44 @@ def kernel_compute_newton_direction(
     n_dofs = newton_rows.segments_start[newton_rows.segments_start.shape[0] - 1]
     for i_dof in range(n_dofs):
         newton_rows.gradient[i_dof] = 0.0
-    dof_handlers.func_derive_solve_scope(newton_rows, newton_state.envs)
+    dof_handlers.func_derive_solve_scope(newton_rows, newton_state.envs, dynamic)
 
     kkt_handlers.func_kkt_linearize(newton_rows, newton_state.envs)
-    assemble_handlers.func_assemble(newton_rows, newton_state.static_bin, newton_state.envs)
-    func_reduce_static_bin(newton_rows, newton_state.static_bin)
+    assemble_handlers.func_assemble(newton_rows, newton_state.static_bin, newton_state.envs, dynamic)
+    if qd.static(dof_handlers.fem_dynamic_mode == FEM_DYNAMIC_MODE.COMBINED_COW):
+        func_reduce_static_bin(
+            newton_rows,
+            newton_state.static_bin,
+            has_mutated_envs=True,
+            clean_envs_idx=dynamic.fem.clean_envs_idx,
+            n_clean_envs=dynamic.fem.n_clean_envs,
+            env_dof_start=dynamic.fem.env_fem_dof_start,
+        )
+    elif qd.static(dof_handlers.fem_dynamic_mode == FEM_DYNAMIC_MODE.STANDALONE_COW):
+        func_reduce_static_bin(
+            newton_rows,
+            newton_state.static_bin,
+            has_mutated_envs=True,
+            clean_envs_idx=dynamic.clean_envs_idx,
+            n_clean_envs=dynamic.n_clean_envs,
+            env_dof_start=dynamic.env_fem_dof_start,
+        )
+    else:
+        func_reduce_static_bin(newton_rows, newton_state.static_bin)
     sorted_assemble_handlers.func_assemble(newton_rows, newton_state.envs, dynamic)
     for _ in range(1):
         func_set_n_triplets(sorted_assemble_handlers.func_count(dynamic, is_bound=False), newton_rows.matrix)
     sorted_assemble_handlers.func_write(newton_rows, newton_state.envs, dynamic)
     func_sort_triplets(newton_rows.matrix)
-    n_static_entries = newton_state.static_bin.values.shape[1] * newton_state.static_bin.blocks_idx.shape[0]
-    func_reduce_triplets(n_static_entries, newton_rows.matrix, block_scalars=9)
+    if qd.static(dof_handlers.fem_dynamic_mode == FEM_DYNAMIC_MODE.COMBINED_COW):
+        n_static_entries = dynamic.fem.n_clean_envs[()] * newton_state.static_bin.blocks_idx.shape[0]
+        func_reduce_triplets(n_static_entries, newton_rows.matrix, block_scalars=9)
+    elif qd.static(dof_handlers.fem_dynamic_mode == FEM_DYNAMIC_MODE.STANDALONE_COW):
+        n_static_entries = dynamic.n_clean_envs[()] * newton_state.static_bin.blocks_idx.shape[0]
+        func_reduce_triplets(n_static_entries, newton_rows.matrix, block_scalars=9)
+    else:
+        n_static_entries = newton_state.static_bin.values.shape[1] * newton_state.static_bin.blocks_idx.shape[0]
+        func_reduce_triplets(n_static_entries, newton_rows.matrix, block_scalars=9)
 
     kkt_handlers.func_kkt_reduce(newton_rows, newton_state.envs)
     krylov_handlers.func_krylov_factorize(newton_state.envs)
@@ -687,7 +731,7 @@ def kernel_compute_newton_direction(
         newton_state.envs.alpha_max[i_b] = 1.0
         newton_state.envs.alpha_ls[i_b] = 1.0
         newton_state.envs.n_line_search_iterations[i_b] = 0
-    dof_handlers.func_retrieve_solution(newton_rows, newton_state.envs)
+    dof_handlers.func_retrieve_solution(newton_rows, newton_state.envs, dynamic)
     for _ in range(1):
         newton_state.loops.is_line_search_running[()] = int(LINE_SEARCH_STATE.STOPPED)
     for i_b in range(newton_state.envs.is_active.shape[0]):
@@ -699,7 +743,7 @@ def kernel_compute_newton_direction(
                 newton_state.envs.failure[i_b] = NEWTON_FAILURE.NON_FINITE
             qd.atomic_max(newton_state.loops.is_line_search_running[()], int(LINE_SEARCH_STATE.RUNNING))
         newton_state.envs.is_line_search_active[i_b] = is_active
-    line_search_handlers.func_limit_direction(newton_state.envs, dof_handlers)
+    line_search_handlers.func_limit_direction(newton_state.envs, dof_handlers, dynamic)
 
 
 @qd.kernel(graph=True)
@@ -724,7 +768,9 @@ def kernel_line_search(
     while qd.graph.do_while(newton_state.loops.is_line_search_running):
         if qd.static(has_custom_ls):
             line_search_handlers.func_probe_merit(newton_rows, newton_state.envs, newton_state.loops)
-        dof_handlers.func_step_forward(newton_state.envs.is_line_search_active, newton_state.envs.alpha_ls, errno)
+        dof_handlers.func_step_forward(
+            newton_state.envs.is_line_search_active, newton_state.envs.alpha_ls, errno, dynamic
+        )
         for i_b in range(newton_state.envs.is_active.shape[0]):
             newton_state.envs.energy_trial[i_b] = 0.0
         energy_handlers.func_eval_energy(
@@ -802,7 +848,7 @@ def kernel_commit_newton_solve(
     for i_b in range(newton_state.envs.is_active.shape[0]):
         if newton_state.envs.failure[i_b] == NEWTON_FAILURE.NON_FINITE:
             qd.atomic_or(errno[i_b], int(NEWTON_ERROR_CODE.INVALID_SOLVE_NAN))
-    dof_handlers.func_commit_solve(newton_state.envs, errno)
+    dof_handlers.func_commit_solve(newton_state.envs, errno, dynamic)
     state_evolution_handlers.func_evolve(newton_state.envs, dynamic, errno)
 
 
