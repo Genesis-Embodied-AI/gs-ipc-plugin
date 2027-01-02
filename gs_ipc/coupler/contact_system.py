@@ -1067,6 +1067,11 @@ class ContactSystem:
         """Current dynamically grown contact buffers for kernel launch."""
         bundle = self._dynamic_slot.value
         assert bundle is not None
+        broad_phase = self.broad_phase.dynamic
+        adhesion_slots = self._model.adhesion_slots_dynamic
+        if bundle.broad_phase is not broad_phase or bundle.adhesion_slots is not adhesion_slots:
+            bundle = replace(bundle, broad_phase=broad_phase, adhesion_slots=adhesion_slots)
+            self._dynamic_slot.value = bundle
         return bundle
 
     def iter_fixed_data(self) -> Iterator[DataItem | ConfigItem]:
@@ -1091,15 +1096,6 @@ class ContactSystem:
         """Return the grown capacity for a dynamic pair or hit buffer."""
         return max(math.ceil(count * PAIR_GROW_FACTOR), capacity)
 
-    def grow_broad_phase(self, n_groups_hits: int, n_hits: int, n_sub_pt: int, n_sub_ee: int, n_truncated: int) -> bool:
-        """Grow broad-phase hit and sub-pair buffers on overflow, refreshing the cached dynamic bundle if replaced."""
-        bundle = self._dynamic_slot.value
-        assert bundle is not None
-        did_grow = self.broad_phase.grow(n_groups_hits, n_hits, n_sub_pt, n_sub_ee, n_truncated)
-        if self.broad_phase.dynamic is not bundle.broad_phase:
-            self._dynamic_slot.value = replace(bundle, broad_phase=self.broad_phase.dynamic)
-        return did_grow
-
     def grow_search(self) -> None:
         """Grow broad-phase and live pair lists after a SEARCH_OVERFLOW or TRUNCATED status."""
         n_groups_hits, n_hits, n_sub_pt, n_sub_ee, n_pt, n_ee, n_truncated = (
@@ -1112,9 +1108,9 @@ class ContactSystem:
         capacity = pairs.pt_idx.shape[0]
         if max(n_pt, n_ee) > capacity:
             self.retire(pairs)
-            pairs = self._new_pairs(self.grown_capacity(max(n_pt, n_ee), capacity))
-        if self.broad_phase.dynamic is not bundle.broad_phase or pairs is not bundle.pairs:
-            self._dynamic_slot.value = replace(bundle, broad_phase=self.broad_phase.dynamic, pairs=pairs)
+            self._dynamic_slot.value = replace(
+                bundle, pairs=self._new_pairs(self.grown_capacity(max(n_pt, n_ee), capacity))
+            )
 
     def ensure_lagged_capacity(self) -> None:
         """Ensure `lagged_pairs` can hold all candidate pairs from the start-of-substep unswept search."""
@@ -1134,15 +1130,6 @@ class ContactSystem:
         if n_needed > capacity:
             self.retire(bundle.blocks)
             self._dynamic_slot.value = replace(bundle, blocks=self._new_blocks(self.grown_capacity(n_needed, capacity)))
-
-    def grow_adhesion(self) -> bool:
-        """Grow the adhesion table if it overflowed, refreshing the cached dynamic bundle when replaced."""
-        did_grow = self._model.grow()
-        if did_grow:
-            bundle = self._dynamic_slot.value
-            assert bundle is not None
-            self._dynamic_slot.value = replace(bundle, adhesion_slots=self._model.adhesion_slots_dynamic)
-        return did_grow
 
     def destroy(self) -> None:
         """Free dynamically grown buffers and clear retired struct references."""
