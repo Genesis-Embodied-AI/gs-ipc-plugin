@@ -587,6 +587,11 @@ class DerivedShellRegion(NamedTuple):
     dihedral_hinges_rest_angle: torch.Tensor
     dihedral_hinges_weight: torch.Tensor
     dihedral_hinges_stiffness: torch.Tensor
+    source_rest_pos: torch.Tensor
+    thickness: float
+    rho: float
+    bending: str | None
+    bending_E: float
 
 
 def _tc_z_to_R_transpose(unit_normals: torch.Tensor) -> torch.Tensor:
@@ -669,6 +674,11 @@ def derive_shell_region(
                 dihedral_hinges_rest_angle=dh_angle,
                 dihedral_hinges_weight=dh_weight,
                 dihedral_hinges_stiffness=dh_k,
+                source_rest_pos=rest_pos_t.clone(),
+                thickness=float(thickness),
+                rho=float(rho),
+                bending=bending,
+                bending_E=float(bending_E),
             )
 
         t0, t1, t2 = tris_t[:, 0].to(torch.int64), tris_t[:, 1].to(torch.int64), tris_t[:, 2].to(torch.int64)
@@ -825,4 +835,80 @@ def derive_shell_region(
             dihedral_hinges_rest_angle=dh_angle,
             dihedral_hinges_weight=dh_weight,
             dihedral_hinges_stiffness=dh_k,
+            source_rest_pos=rest_pos_t.clone(),
+            thickness=float(thickness),
+            rho=float(rho),
+            bending=bending,
+            bending_E=float(bending_E),
         )
+
+
+def validate_derived_shell_region(
+    derived: object,
+    transform: ValidatedTransform,
+    *,
+    thickness: float,
+    rho: float,
+    bending: str | None = None,
+    bending_E: float = 0.0,
+    check_bending: bool = True,
+) -> DerivedShellRegion:
+    """Validate that a cached `DerivedShellRegion` matches `transform` and shell parameters on `gs.device`."""
+    if not isinstance(derived, DerivedShellRegion):
+        raise ValueError(f"Expected DerivedShellRegion, got {type(derived).__name__}.")
+
+    exp_dev = _device_key(gs.device)
+    n_v, n_t = transform.n_new_verts, transform.n_new_tris
+    if not isinstance(derived.edges_verts_idx, torch.Tensor) or derived.edges_verts_idx.ndim != 2:
+        raise ValueError("DerivedShellRegion.edges_verts_idx must be a 2D tensor.")
+    if not isinstance(derived.quadratic_hinges_verts_idx, torch.Tensor) or derived.quadratic_hinges_verts_idx.ndim != 2:
+        raise ValueError("DerivedShellRegion.quadratic_hinges_verts_idx must be a 2D tensor.")
+    if not isinstance(derived.dihedral_hinges_verts_idx, torch.Tensor) or derived.dihedral_hinges_verts_idx.ndim != 2:
+        raise ValueError("DerivedShellRegion.dihedral_hinges_verts_idx must be a 2D tensor.")
+
+    n_e = int(derived.edges_verts_idx.shape[0])
+    n_qh = int(derived.quadratic_hinges_verts_idx.shape[0])
+    n_dh = int(derived.dihedral_hinges_verts_idx.shape[0])
+    specs: tuple[tuple[str, torch.dtype, tuple[int, ...]], ...] = (
+        ("source_rest_pos", gs.tc_float, (n_v, 3)),
+        ("vertices_mass", gs.tc_float, (n_v,)),
+        ("vertices_area_weight", gs.tc_float, (n_v,)),
+        ("edges_verts_idx", gs.tc_int, (n_e, 2)),
+        ("edges_area_weight", gs.tc_float, (n_e,)),
+        ("edges_rest_length_sq", gs.tc_float, (n_e,)),
+        ("edges_owned_verts_idx", gs.tc_int, (n_e, 2)),
+        ("triangles_verts_idx", gs.tc_int, (n_t, 3)),
+        ("triangles_rest_inv", gs.tc_float, (n_t, 2, 2)),
+        ("triangles_volume", gs.tc_float, (n_t,)),
+        ("triangles_area_weight", gs.tc_float, (n_t,)),
+        ("triangles_owned_edges_idx", gs.tc_int, (n_t, 3)),
+        ("quadratic_hinges_verts_idx", gs.tc_int, (n_qh, 4)),
+        ("quadratic_hinges_bending_form", gs.tc_float, (n_qh, 4, 4)),
+        ("quadratic_hinges_stiffness", gs.tc_float, (n_qh,)),
+        ("dihedral_hinges_verts_idx", gs.tc_int, (n_dh, 4)),
+        ("dihedral_hinges_rest_angle", gs.tc_float, (n_dh,)),
+        ("dihedral_hinges_weight", gs.tc_float, (n_dh,)),
+        ("dihedral_hinges_stiffness", gs.tc_float, (n_dh,)),
+    )
+    for name, exp_dtype, exp_shape in specs:
+        t = getattr(derived, name)
+        if not isinstance(t, torch.Tensor):
+            raise ValueError(f"DerivedShellRegion.{name} must be a torch.Tensor, got {type(t).__name__}.")
+        if _device_key(t.device) != exp_dev:
+            raise ValueError(f"DerivedShellRegion.{name} must reside on {gs.device}, got {t.device}.")
+        if t.dtype != exp_dtype:
+            raise ValueError(f"DerivedShellRegion.{name} must have dtype {exp_dtype}, got {t.dtype}.")
+        if tuple(t.shape) != exp_shape:
+            raise ValueError(f"DerivedShellRegion.{name} must have shape {exp_shape}, got {tuple(t.shape)}.")
+
+    with torch.inference_mode(False), torch.no_grad():
+        if not bool(torch.equal(derived.triangles_verts_idx, transform.new_tris)):
+            raise ValueError("DerivedShellRegion.triangles_verts_idx does not match transform.new_tris.")
+        if not bool(torch.equal(derived.source_rest_pos, transform.new_rest_pos)):
+            raise ValueError("DerivedShellRegion.source_rest_pos does not match transform.new_rest_pos.")
+        if derived.thickness != float(thickness) or derived.rho != float(rho):
+            raise ValueError("DerivedShellRegion thickness or rho does not match expected shell parameters.")
+        if check_bending and (derived.bending != bending or derived.bending_E != float(bending_E)):
+            raise ValueError("DerivedShellRegion bending or bending_E does not match expected shell parameters.")
+
+    return derived
