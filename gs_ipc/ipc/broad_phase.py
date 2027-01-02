@@ -29,6 +29,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 
 import numpy as np
+import torch
 
 import quadrants as qd
 
@@ -245,14 +246,19 @@ def func_vertex_sweep_end(i_v: int, i_b: int, positions: qd.Tensor, displacement
 
 
 @qd.func
+def func_screw_bulge(pos: qd.types.vector(3), pivot: qd.types.vector(3), rotation: qd.types.vector(3)) -> float:
+    """Return how far a screw path bulges out of its chord, r |w|^2 / 8 for lever arm r and rotation w."""
+    return 0.125 * (pos - pivot).norm() * rotation.norm_sqr()
+
+
+@qd.func
 def func_vertex_bulge(
     i_v: int, i_b: int, positions: qd.Tensor, pivots: qd.Tensor, rotations: qd.Tensor, is_screw: qd.template()
 ) -> float:
-    """Return how far the screw path of a vertex bulges out of its chord over the sweep, r |w|^2 / 8 for a lever arm r
-    and a rotation w (the sagitta of the arc), zero for a vertex moving straight."""
+    """Return how far the screw path of a vertex bulges out of its chord over the sweep, zero for straight motion."""
     bulge = gs.qd_float(0.0)
     if qd.static(is_screw):
-        bulge = 0.125 * (positions[i_v, i_b] - pivots[i_v, i_b]).norm() * rotations[i_v, i_b].norm_sqr()
+        bulge = func_screw_bulge(positions[i_v, i_b], pivots[i_v, i_b], rotations[i_v, i_b])
     return bulge
 
 
@@ -768,3 +774,27 @@ class EFBroadPhase:
             self._retire(self.sub_pairs)
             self.sub_pairs = EFSubPairs(sizes={EF_SUB_PT: capacities_grown[2], EF_SUB_EE: capacities_grown[3]})
         return capacities_grown != capacities or self._is_thread_query
+
+
+def compute_ef_ownership(n_verts: int, edges: torch.Tensor, tris: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute unique edge->vertex and triangle->edge ownership tensors on `gs.device`."""
+    with torch.inference_mode(False), torch.no_grad():
+        e_t, t_t = edges.to(device=gs.device, dtype=gs.tc_int), tris.to(device=gs.device, dtype=gs.tc_int)
+        ne, nt, dev = int(e_t.shape[0]), int(t_t.shape[0]), gs.device
+        if n_verts == 0 or ne == 0 or nt == 0:
+            return torch.zeros((ne, 2), dtype=gs.tc_int, device=dev), torch.zeros((nt, 3), dtype=gs.tc_int, device=dev)
+        e64, t64 = e_t.to(torch.int64), t_t.to(torch.int64)
+        ek = (torch.minimum(e64[:, 0], e64[:, 1]) << 32) | torch.maximum(e64[:, 0], e64[:, 1])
+        e_ord = torch.argsort(ek)
+        sk = (torch.minimum(t64, t64[:, (1, 2, 0)]) << 32) | torch.maximum(t64, t64[:, (1, 2, 0)])
+        tri_e = e_ord[torch.searchsorted(ek[e_ord], sk.reshape(-1)).reshape(nt, 3)]
+        assert bool((ek[tri_e] == sk).all().item())
+        out = []
+        for n_item, n_own, idx64, val in ((n_verts, ne, e64, e_t), (ne, nt, tri_e, tri_e.to(gs.tc_int))):
+            ids = torch.arange(n_own, dtype=torch.int64, device=dev)
+            own = torch.full((n_item,), n_own, dtype=torch.int64, device=dev)
+            own.scatter_reduce_(0, idx64.reshape(-1), ids[:, None].expand_as(idx64).reshape(-1), reduce="amin")
+            if bool((own == n_own).any().item()):
+                gs.raise_exception("EF ownership requires every vertex in an edge and every edge in a triangle.")
+            out.append(torch.where(own[idx64] == ids[:, None], val, -1).contiguous())
+        return out[0], out[1]

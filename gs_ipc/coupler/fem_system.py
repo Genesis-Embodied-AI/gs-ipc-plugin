@@ -9,7 +9,7 @@ import quadrants as qd
 
 import genesis as gs
 import genesis.utils.geom as gu
-from gs_ipc.numerics.newton import NEWTON_ERROR_CODE, DofSegmentConfig, NewtonEnvsState, NewtonStages
+from gs_ipc.numerics.newton import FEM_DYNAMIC_MODE, NEWTON_ERROR_CODE, DofSegmentConfig, NewtonEnvsState, NewtonStages
 from gs_ipc.numerics.bcoo import func_write_triplet
 from gs_ipc.numerics.newton_rows import NewtonRowsState, func_add_vec3, func_read_vec3
 from genesis.engine.solvers.fem_solver import FEM_ERROR_CODE, FEMSolver, FEMState, func_constraint_target
@@ -324,6 +324,70 @@ class FEMNodesState(Data, kind=DataKind.SCRATCH, shape=(FEM_NODES, ENVS)):
 
 
 @qd.func
+def func_predict_fem_vertex_constraint(
+    dt: float,
+    mass: float,
+    x_cur: qd.types.vector(3),
+    is_con: bool,
+    is_soft: bool,
+    stiff: float,
+    tgt_in: qd.types.vector(3),
+    link_idx: int,
+    link_lpos: qd.types.vector(3),
+    i_b: int,
+    links_state: qd.template(),
+    has_links: qd.template(),
+    strength_ratio: float,
+    pin_dist_tol: float,
+):
+    """Evaluate per-vertex constraint target, pin state, and effective constraint mass for one FEM node."""
+    is_kinematic = False
+    is_fixed = False
+    target_pos = x_cur
+    constraint_mass = gs.qd_float(0.0)
+    if is_con:
+        target_pos = tgt_in
+        if qd.static(has_links):
+            if link_idx >= 0:
+                target_pos = links_state.pos[link_idx, i_b] + gu.qd_transform_by_quat(
+                    link_lpos, links_state.quat[link_idx, i_b]
+                )
+        if is_soft:
+            constraint_mass = dt * dt * stiff
+        else:
+            is_kinematic = True
+            constraint_mass = strength_ratio * mass
+            is_fixed = (x_cur - target_pos).norm_sqr() < pin_dist_tol * pin_dist_tol
+    return target_pos, is_fixed, is_kinematic, constraint_mass, x_cur
+
+
+@qd.func
+def func_is_clean_fem_env(
+    i_b: int, dynamic: qd.RuntimeTyped, fem_dynamic_mode: qd.template() = FEM_DYNAMIC_MODE.STATIC
+) -> bool:
+    """Return whether environment `i_b` executes the static clean FEM path."""
+    is_clean = True
+    if qd.static(fem_dynamic_mode == FEM_DYNAMIC_MODE.COMBINED_COW):
+        is_clean = not dynamic.fem.env_is_mutated[i_b]
+    elif qd.static(fem_dynamic_mode == FEM_DYNAMIC_MODE.STANDALONE_COW):
+        is_clean = not dynamic.env_is_mutated[i_b]
+    return is_clean
+
+
+@qd.func
+def func_clean_fem_env_dof_start(
+    i_b: int, n_vertices: int, dynamic: qd.RuntimeTyped, fem_dynamic_mode: qd.template() = FEM_DYNAMIC_MODE.STATIC
+) -> int:
+    """Return the scalar DOF offset within the FEM segment of clean environment `i_b`."""
+    env_dof_start = 3 * i_b * n_vertices
+    if qd.static(fem_dynamic_mode == FEM_DYNAMIC_MODE.COMBINED_COW):
+        env_dof_start = dynamic.fem.env_fem_dof_start[i_b]
+    elif qd.static(fem_dynamic_mode == FEM_DYNAMIC_MODE.STANDALONE_COW):
+        env_dof_start = dynamic.env_fem_dof_start[i_b]
+    return env_dof_start
+
+
+@qd.func
 def _func_fem_publish_vertex(
     i_sv: int,
     i_b: int,
@@ -409,7 +473,7 @@ class FEMSystem:
         nodes_mass: np.ndarray,
         surface_node_idx: np.ndarray,
         links_state: LinksState,
-        contact_state: ContactState,
+        contact_state: ContactState | None,
         options: IPCCouplerOptions,
     ) -> None:
         self._fem_state = fem_solver.fem_state
@@ -417,9 +481,11 @@ class FEMSystem:
         self._vertex_constraints = fem_solver.vertex_constraints
         self._links_state = links_state
         self._contact_state = contact_state
+        self._has_contact_state = contact_state is not None
         self._fem_errno = fem_solver._errno
         self.segment_config: DofSegmentConfig | None = None
         self.partition_idx = -1
+        self.fem_dynamic_mode: int = FEM_DYNAMIC_MODE.STATIC
 
         self.nodes_info = FEMNodesInfo(
             sizes={FEM_NODES: fem_solver.n_vertices, FEM_SURFACE_VERTICES: len(surface_node_idx)},
@@ -467,27 +533,38 @@ class FEMSystem:
             self.nodes_state.pos_tilde[i_v, i_b] = (
                 pos + dt * self._fem_state.vertices.vel[i_v, i_b] + dt * dt * self._fem_gravity[i_b]
             )
-            is_kinematic = False
-            is_fixed = False
-            target_pos = pos
-            constraint_mass = gs.qd_float(0.0)
             i_con = -1
             if self._vertex_constraints.n_constraints[i_b] > 0:
                 i_con = self._vertex_constraints.vertices_constraint_idx[i_v, i_b]
-            if i_con >= 0:
-                target_pos = func_constraint_target(i_con, i_b, self._links_state, self._vertex_constraints)
-                if self._vertex_constraints.is_soft_constraint[i_con, i_b]:
-                    constraint_mass = dt * dt * self._vertex_constraints.stiffness[i_con, i_b]
-                else:
-                    is_kinematic = True
-                    constraint_mass = self.nodes_info.constraint_strength_ratio[None] * self.nodes_info.mass[i_v]
-                    pin_dist = self.nodes_info.constraint_pin_dist[None]
-                    is_fixed = (pos - target_pos).norm_sqr() < pin_dist * pin_dist
+            is_con = i_con >= 0
+            is_soft = False
+            stiff = gs.qd_float(0.0)
+            tgt_in = pos
+            if is_con:
+                tgt_in = func_constraint_target(i_con, i_b, self._links_state, self._vertex_constraints)
+                is_soft = self._vertex_constraints.is_soft_constraint[i_con, i_b] != 0
+                stiff = self._vertex_constraints.stiffness[i_con, i_b]
+            target_pos, is_fixed, is_kinematic, constraint_mass, pos_next = func_predict_fem_vertex_constraint(
+                dt,
+                self.nodes_info.mass[i_v],
+                pos,
+                is_con,
+                is_soft,
+                stiff,
+                tgt_in,
+                -1,
+                qd.Vector.zero(gs.qd_float, 3),
+                i_b,
+                self._links_state,
+                False,
+                self.nodes_info.constraint_strength_ratio[None],
+                self.nodes_info.constraint_pin_dist[None],
+            )
             self.nodes_state.is_kinematic[i_v, i_b] = is_kinematic
             self.nodes_state.is_fixed[i_v, i_b] = is_fixed
             self.nodes_state.target_pos[i_v, i_b] = target_pos
             self.nodes_state.constraint_mass[i_v, i_b] = constraint_mass
-            self._fem_state.vertices.pos_next[i_v, i_b] = pos
+            self._fem_state.vertices.pos_next[i_v, i_b] = pos_next
 
     @qd.func(requires_top_level=True)
     def func_forward_vertices(self):
@@ -523,105 +600,122 @@ class FEMSystem:
     # ---------------------- Newton DOF system protocol (@qd.func) ------------------------
 
     @qd.func
-    def func_count_rows(self) -> int:
+    def func_count_rows(self, dynamic: qd.RuntimeTyped) -> int:
         """Return the number of scalar DOFs owned by the FEM segment."""
-        return 3 * self._fem_state.vertices.pos.shape[1] * self._fem_state.vertices.pos.shape[0]
+        n_rows = 3 * self._fem_state.vertices.pos.shape[1] * self._fem_state.vertices.pos.shape[0]
+        if qd.static(self.fem_dynamic_mode == FEM_DYNAMIC_MODE.COMBINED_COW):
+            n_rows = dynamic.fem.total_fem_dofs[()]
+        elif qd.static(self.fem_dynamic_mode == FEM_DYNAMIC_MODE.STANDALONE_COW):
+            n_rows = dynamic.total_fem_dofs[()]
+        return n_rows
 
     @qd.func(requires_top_level=True)
-    def func_init_solve(self, envs: NewtonEnvsState):
+    def func_init_solve(self, envs: NewtonEnvsState, dynamic: qd.RuntimeTyped):
         """Publish start-of-solve surface node positions into the contact surface."""
-        n_surface_vertices = self.nodes_info.surface_node_idx.shape[0]
-        n_envs = self._fem_state.vertices.pos.shape[1]
-        for i_sv, i_b in qd.ndrange(n_surface_vertices, n_envs):
-            i_v = self.nodes_info.surface_node_idx[i_sv]
-            self._contact_state.vertices.pos[i_sv, i_b] = self._fem_state.vertices.pos_next[i_v, i_b]
-            self._contact_state.vertices.pos_lagged[i_sv, i_b] = self._fem_state.vertices.pos[i_v, i_b]
-            self._contact_state.vertices.is_fixed[i_sv, i_b] = self.nodes_state.is_fixed[i_v, i_b]
+        if qd.static(self._has_contact_state):
+            n_surface_vertices = self.nodes_info.surface_node_idx.shape[0]
+            n_envs = self._fem_state.vertices.pos.shape[1]
+            for i_sv, i_b in qd.ndrange(n_surface_vertices, n_envs):
+                if func_is_clean_fem_env(i_b, dynamic, self.fem_dynamic_mode):
+                    i_v = self.nodes_info.surface_node_idx[i_sv]
+                    self._contact_state.vertices.pos[i_sv, i_b] = self._fem_state.vertices.pos_next[i_v, i_b]
+                    self._contact_state.vertices.pos_lagged[i_sv, i_b] = self._fem_state.vertices.pos[i_v, i_b]
+                    self._contact_state.vertices.is_fixed[i_sv, i_b] = self.nodes_state.is_fixed[i_v, i_b]
 
     @qd.func(requires_top_level=True)
-    def func_derive_solve_scope(self, newton_rows: NewtonRowsState, envs: NewtonEnvsState):
-        """Pin the kinematic nodes that reached their target and publish the rows of every node."""
+    def func_derive_solve_scope(self, newton_rows: NewtonRowsState, envs: NewtonEnvsState, dynamic: qd.RuntimeTyped):
+        """Pin the kinematic nodes that reached their target and publish the rows of every clean node."""
         n_vertices = self._fem_state.vertices.pos.shape[0]
         n_surface_vertices = self.nodes_info.surface_node_idx.shape[0]
         n_envs = self._fem_state.vertices.pos.shape[1]
         for i_v, i_b in qd.ndrange(n_vertices, n_envs):
-            dof_start = newton_rows.segments_start[qd.static(self.segment_config.segment_idx)]
-            pin_dist = self.nodes_info.constraint_pin_dist[None]
-            if self.nodes_state.is_kinematic[i_v, i_b] and not self.nodes_state.is_fixed[i_v, i_b]:
-                pos_error = self._fem_state.vertices.pos_next[i_v, i_b] - self.nodes_state.target_pos[i_v, i_b]
-                if pos_error.norm_sqr() < pin_dist * pin_dist:
-                    self.nodes_state.is_fixed[i_v, i_b] = True
-            i_dof = dof_start + 3 * (i_b * n_vertices + i_v)
-            for k in qd.static(range(3)):
-                newton_rows.dofs_env_idx[i_dof + k] = i_b
-        for i_sv, i_b in qd.ndrange(n_surface_vertices, n_envs):
-            dof_start = newton_rows.segments_start[qd.static(self.segment_config.segment_idx)]
-            i_v = self.nodes_info.surface_node_idx[i_sv]
-            self._contact_state.vertices.is_fixed[i_sv, i_b] = self.nodes_state.is_fixed[i_v, i_b]
-            self._contact_state.vertices.dof_idx[i_sv, i_b] = dof_start + 3 * (i_b * n_vertices + i_v)
+            if func_is_clean_fem_env(i_b, dynamic, self.fem_dynamic_mode):
+                env_dof_start = func_clean_fem_env_dof_start(i_b, n_vertices, dynamic, self.fem_dynamic_mode)
+                dof_start = newton_rows.segments_start[qd.static(self.segment_config.segment_idx)]
+                pin_dist = self.nodes_info.constraint_pin_dist[None]
+                if self.nodes_state.is_kinematic[i_v, i_b] and not self.nodes_state.is_fixed[i_v, i_b]:
+                    pos_error = self._fem_state.vertices.pos_next[i_v, i_b] - self.nodes_state.target_pos[i_v, i_b]
+                    if pos_error.norm_sqr() < pin_dist * pin_dist:
+                        self.nodes_state.is_fixed[i_v, i_b] = True
+                i_dof = dof_start + env_dof_start + 3 * i_v
+                for k in qd.static(range(3)):
+                    newton_rows.dofs_env_idx[i_dof + k] = i_b
+        if qd.static(self._has_contact_state):
+            for i_sv, i_b in qd.ndrange(n_surface_vertices, n_envs):
+                if func_is_clean_fem_env(i_b, dynamic, self.fem_dynamic_mode):
+                    env_dof_start = func_clean_fem_env_dof_start(i_b, n_vertices, dynamic, self.fem_dynamic_mode)
+                    dof_start = newton_rows.segments_start[qd.static(self.segment_config.segment_idx)]
+                    i_v = self.nodes_info.surface_node_idx[i_sv]
+                    self._contact_state.vertices.is_fixed[i_sv, i_b] = self.nodes_state.is_fixed[i_v, i_b]
+                    self._contact_state.vertices.dof_idx[i_sv, i_b] = dof_start + env_dof_start + 3 * i_v
 
     @qd.func(requires_top_level=True)
-    def func_retrieve_solution(self, newton_rows: NewtonRowsState, envs: NewtonEnvsState):
+    def func_retrieve_solution(self, newton_rows: NewtonRowsState, envs: NewtonEnvsState, dynamic: qd.RuntimeTyped):
         """Record node Newton directions from `newton_rows.solution` and update `max_displacement`."""
         n_vertices = self._fem_state.vertices.pos.shape[0]
         n_surface_vertices = self.nodes_info.surface_node_idx.shape[0]
         n_envs = self._fem_state.vertices.pos.shape[1]
         for i_v, i_b in qd.ndrange(n_vertices, n_envs):
-            if envs.is_active[i_b]:
+            if func_is_clean_fem_env(i_b, dynamic, self.fem_dynamic_mode) and envs.is_active[i_b]:
+                env_dof_start = func_clean_fem_env_dof_start(i_b, n_vertices, dynamic, self.fem_dynamic_mode)
                 dof_start = newton_rows.segments_start[qd.static(self.segment_config.segment_idx)]
                 displacement = qd.Vector.zero(gs.qd_float, 3)
                 if not self.nodes_state.is_fixed[i_v, i_b]:
-                    i_dof = dof_start + 3 * (i_b * n_vertices + i_v)
+                    i_dof = dof_start + env_dof_start + 3 * i_v
                     displacement = -func_read_vec3(newton_rows.solution, i_dof)
                 x = self._fem_state.vertices.pos_next[i_v, i_b]
                 self.nodes_state.pos_start[i_v, i_b] = x
                 self.nodes_state.displacement[i_v, i_b] = displacement
                 qd.atomic_max(envs.max_displacement[i_b], qd.max(qd.abs(displacement).max(), 0.0))
-        for i_sv, i_b in qd.ndrange(n_surface_vertices, n_envs):
-            if envs.is_active[i_b]:
-                i_v = self.nodes_info.surface_node_idx[i_sv]
-                self._contact_state.vertices.displacement[i_sv, i_b] = self.nodes_state.displacement[i_v, i_b]
+        if qd.static(self._has_contact_state):
+            for i_sv, i_b in qd.ndrange(n_surface_vertices, n_envs):
+                if func_is_clean_fem_env(i_b, dynamic, self.fem_dynamic_mode) and envs.is_active[i_b]:
+                    i_v = self.nodes_info.surface_node_idx[i_sv]
+                    self._contact_state.vertices.displacement[i_sv, i_b] = self.nodes_state.displacement[i_v, i_b]
 
     @qd.func(requires_top_level=True)
-    def func_scale_direction(self, envs_mask: qd.Tensor, scale: qd.Tensor):
+    def func_scale_direction(self, envs_mask: qd.Tensor, scale: qd.Tensor, dynamic: qd.RuntimeTyped):
         """Scale node Newton directions and contact sweeps by per-env `scale`."""
         n_surface_vertices = self.nodes_info.surface_node_idx.shape[0]
         n_envs = self._fem_state.vertices.pos.shape[1]
         for i_v, i_b in qd.ndrange(*self._fem_state.vertices.pos.shape):
-            if envs_mask[i_b]:
+            if func_is_clean_fem_env(i_b, dynamic, self.fem_dynamic_mode) and envs_mask[i_b]:
                 self.nodes_state.displacement[i_v, i_b] = scale[i_b] * self.nodes_state.displacement[i_v, i_b]
-        for i_sv, i_b in qd.ndrange(n_surface_vertices, n_envs):
-            if envs_mask[i_b]:
-                i_v = self.nodes_info.surface_node_idx[i_sv]
-                self._contact_state.vertices.displacement[i_sv, i_b] = self.nodes_state.displacement[i_v, i_b]
+        if qd.static(self._has_contact_state):
+            for i_sv, i_b in qd.ndrange(n_surface_vertices, n_envs):
+                if func_is_clean_fem_env(i_b, dynamic, self.fem_dynamic_mode) and envs_mask[i_b]:
+                    i_v = self.nodes_info.surface_node_idx[i_sv]
+                    self._contact_state.vertices.displacement[i_sv, i_b] = self.nodes_state.displacement[i_v, i_b]
 
     @qd.func(requires_top_level=True)
-    def func_step_forward(self, envs_mask: qd.Tensor, alpha: qd.Tensor, errno: qd.Tensor):
+    def func_step_forward(self, envs_mask: qd.Tensor, alpha: qd.Tensor, errno: qd.Tensor, dynamic: qd.RuntimeTyped):
         """Advance node trial positions by `alpha[i_b]` along the Newton direction."""
         n_surface_vertices = self.nodes_info.surface_node_idx.shape[0]
         n_envs = self._fem_state.vertices.pos.shape[1]
         for i_v, i_b in qd.ndrange(*self._fem_state.vertices.pos.shape):
-            if envs_mask[i_b]:
+            if func_is_clean_fem_env(i_b, dynamic, self.fem_dynamic_mode) and envs_mask[i_b]:
                 self._fem_state.vertices.pos_next[i_v, i_b] = (
                     self.nodes_state.pos_start[i_v, i_b] + alpha[i_b] * self.nodes_state.displacement[i_v, i_b]
                 )
-        for i_sv, i_b in qd.ndrange(n_surface_vertices, n_envs):
-            if envs_mask[i_b]:
-                i_v = self.nodes_info.surface_node_idx[i_sv]
-                self._contact_state.vertices.pos[i_sv, i_b] = self._fem_state.vertices.pos_next[i_v, i_b]
+        if qd.static(self._has_contact_state):
+            for i_sv, i_b in qd.ndrange(n_surface_vertices, n_envs):
+                if func_is_clean_fem_env(i_b, dynamic, self.fem_dynamic_mode) and envs_mask[i_b]:
+                    i_v = self.nodes_info.surface_node_idx[i_sv]
+                    self._contact_state.vertices.pos[i_sv, i_b] = self._fem_state.vertices.pos_next[i_v, i_b]
 
     @qd.func(requires_top_level=True)
-    def func_commit_solve(self, envs: NewtonEnvsState, errno: qd.Tensor):
+    def func_commit_solve(self, envs: NewtonEnvsState, errno: qd.Tensor, dynamic: qd.RuntimeTyped):
         """Write end-of-solve node velocities to `fem_state.vertices.vel_next`."""
         for i_v, i_b in qd.ndrange(*self._fem_state.vertices.pos.shape):
-            dt = self.nodes_info.substep_dt[None]
-            pos = self._fem_state.vertices.pos[i_v, i_b]
-            if errno[i_b] != 0:
-                self._fem_state.vertices.pos_next[i_v, i_b] = pos
-                self._fem_state.vertices.vel_next[i_v, i_b] = self._fem_state.vertices.vel[i_v, i_b]
-            else:
-                pos_next = self._fem_state.vertices.pos_next[i_v, i_b]
-                self._fem_state.vertices.vel_next[i_v, i_b] = (pos_next - pos) / dt
-                if not qd_isfinite(pos_next):
-                    qd.atomic_or(errno[i_b], int(NEWTON_ERROR_CODE.INVALID_SOLVE_NAN))
-                    qd.atomic_or(self._fem_errno[i_b], int(FEM_ERROR_CODE.INVALID_VERTEX_NAN))
+            if func_is_clean_fem_env(i_b, dynamic, self.fem_dynamic_mode):
+                dt = self.nodes_info.substep_dt[None]
+                pos = self._fem_state.vertices.pos[i_v, i_b]
+                if errno[i_b] != 0:
+                    self._fem_state.vertices.pos_next[i_v, i_b] = pos
+                    self._fem_state.vertices.vel_next[i_v, i_b] = self._fem_state.vertices.vel[i_v, i_b]
+                else:
+                    pos_next = self._fem_state.vertices.pos_next[i_v, i_b]
+                    self._fem_state.vertices.vel_next[i_v, i_b] = (pos_next - pos) / dt
+                    if not qd_isfinite(pos_next):
+                        qd.atomic_or(errno[i_b], int(NEWTON_ERROR_CODE.INVALID_SOLVE_NAN))
+                        qd.atomic_or(self._fem_errno[i_b], int(FEM_ERROR_CODE.INVALID_VERTEX_NAN))

@@ -667,17 +667,17 @@ class RigidSolverAdapter:
     # ---------------------- DofHandlers protocol (@qd.func) ------------------------------
 
     @qd.func
-    def func_count_rows(self) -> int:
+    def func_count_rows(self, dynamic: qd.RuntimeTyped) -> int:
         """Rigid DOFs are matrix-free and own zero BCOO rows."""
         return gs.qd_int(0)
 
     @qd.func(requires_top_level=True)
-    def func_derive_solve_scope(self, newton_rows: NewtonRowsState, envs: NewtonEnvsState):
+    def func_derive_solve_scope(self, newton_rows: NewtonRowsState, envs: NewtonEnvsState, dynamic: qd.RuntimeTyped):
         """Rigid DOFs own no rows, so their solve scope publishes nothing."""
         pass
 
     @qd.func(requires_top_level=True)
-    def func_init_solve(self, envs: NewtonEnvsState):
+    def func_init_solve(self, envs: NewtonEnvsState, dynamic: qd.RuntimeTyped):
         """Initialize rigid DOF unknowns and group RigidSolver constraint rows by island."""
         n_envs = self.rigid_dofs.x.shape[1]
         for i_d, i_b in qd.ndrange(self.rigid_dofs.x.shape[0], n_envs):
@@ -715,7 +715,7 @@ class RigidSolverAdapter:
                     self._constraint_state.island.is_improved[i_island, i_b] = True
 
     @qd.func(requires_top_level=True)
-    def func_retrieve_solution(self, newton_rows: NewtonRowsState, envs: NewtonEnvsState):
+    def func_retrieve_solution(self, newton_rows: NewtonRowsState, envs: NewtonEnvsState, dynamic: qd.RuntimeTyped):
         """Record rigid DOF Newton direction `dx = -solution` and update `max_displacement`."""
         for i_d, i_b in qd.ndrange(*self.rigid_dofs.x.shape):
             if envs.is_active[i_b]:
@@ -726,14 +726,14 @@ class RigidSolverAdapter:
                     qd.atomic_max(envs.max_displacement[i_b], qd.abs(dx))
 
     @qd.func(requires_top_level=True)
-    def func_scale_direction(self, envs_mask: qd.Tensor, scale: qd.Tensor):
+    def func_scale_direction(self, envs_mask: qd.Tensor, scale: qd.Tensor, dynamic: qd.RuntimeTyped):
         """Scale rigid DOF search direction by per-env `scale`."""
         for i_d, i_b in qd.ndrange(*self.rigid_dofs.dx.shape):
             if envs_mask[i_b]:
                 self.rigid_dofs.dx[i_d, i_b] = scale[i_b] * self.rigid_dofs.dx[i_d, i_b]
 
     @qd.func(requires_top_level=True)
-    def func_step_forward(self, envs_mask: qd.Tensor, alpha: qd.Tensor, errno: qd.Tensor):
+    def func_step_forward(self, envs_mask: qd.Tensor, alpha: qd.Tensor, errno: qd.Tensor, dynamic: qd.RuntimeTyped):
         """Advance rigid DOF unknowns to trial step `alpha[i_b]`."""
         for i_d, i_b in qd.ndrange(*self.rigid_dofs.x.shape):
             if envs_mask[i_b]:
@@ -742,7 +742,7 @@ class RigidSolverAdapter:
                 )
 
     @qd.func(requires_top_level=True)
-    def func_commit_solve(self, envs: NewtonEnvsState, errno: qd.Tensor):
+    def func_commit_solve(self, envs: NewtonEnvsState, errno: qd.Tensor, dynamic: qd.RuntimeTyped):
         """Write solved accelerations and constraint forces back to RigidSolver, freezing failed envs."""
         n_envs = self.rigid_dofs.x.shape[1]
         for i_b in range(n_envs):

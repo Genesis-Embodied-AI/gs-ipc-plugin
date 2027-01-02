@@ -850,12 +850,12 @@ class RigidContactProxySystem:
     # ---------------------- DofHandlers protocol (@qd.func) ------------------------------
 
     @qd.func
-    def func_count_rows(self) -> int:
+    def func_count_rows(self, dynamic: qd.RuntimeTyped) -> int:
         """Return the number of scalar DOFs owned by the proxy segment (6 per proxy per env)."""
         return 6 * self.proxies_state.pos.shape[1] * self.proxies_info.link_idx.shape[0]
 
     @qd.func(requires_top_level=True)
-    def func_init_solve(self, envs: NewtonEnvsState):
+    def func_init_solve(self, envs: NewtonEnvsState, dynamic: qd.RuntimeTyped):
         """Mark moving proxy links constrained and reset proxy globalization metrics and flags."""
         n_envs = self.proxies_state.pos.shape[1]
         for i_p, i_b in qd.ndrange(self.proxies_info.link_idx.shape[0], n_envs):
@@ -890,7 +890,7 @@ class RigidContactProxySystem:
             self.proxies_envs.penalty_trial[i_b] = 0.0
 
     @qd.func(requires_top_level=True)
-    def func_derive_solve_scope(self, newton_rows: NewtonRowsState, envs: NewtonEnvsState):
+    def func_derive_solve_scope(self, newton_rows: NewtonRowsState, envs: NewtonEnvsState, dynamic: qd.RuntimeTyped):
         """Publish the rows of every proxy and of every proxy contact vertex."""
         n_proxies = self.proxies_info.link_idx.shape[0]
         n_envs = self.proxies_state.pos.shape[1]
@@ -908,7 +908,7 @@ class RigidContactProxySystem:
             )
 
     @qd.func(requires_top_level=True)
-    def func_retrieve_solution(self, newton_rows: NewtonRowsState, envs: NewtonEnvsState):
+    def func_retrieve_solution(self, newton_rows: NewtonRowsState, envs: NewtonEnvsState, dynamic: qd.RuntimeTyped):
         """Expand rigid DOF Newton directions into proxy SE(3) directions and update `max_displacement`."""
         n_envs = self.proxies_state.pos.shape[1]
         n_proxies = self.proxies_info.link_idx.shape[0]
@@ -943,7 +943,7 @@ class RigidContactProxySystem:
                 )
 
     @qd.func(requires_top_level=True)
-    def func_scale_direction(self, envs_mask: qd.Tensor, scale: qd.Tensor):
+    def func_scale_direction(self, envs_mask: qd.Tensor, scale: qd.Tensor, dynamic: qd.RuntimeTyped):
         """Scale proxy SE(3) search directions by per-env `scale`."""
         for i_p, i_b in qd.ndrange(self.proxies_info.link_idx.shape[0], self.proxies.constraint.shape[1]):
             if envs_mask[i_b] and not self.proxies_info.is_fixed[i_p]:
@@ -951,7 +951,7 @@ class RigidContactProxySystem:
                 self.proxies.direction_rot[i_p, i_b] = scale[i_b] * self.proxies.direction_rot[i_p, i_b]
 
     @qd.func(requires_top_level=True)
-    def func_step_forward(self, envs_mask: qd.Tensor, alpha: qd.Tensor, errno: qd.Tensor):
+    def func_step_forward(self, envs_mask: qd.Tensor, alpha: qd.Tensor, errno: qd.Tensor, dynamic: qd.RuntimeTyped):
         """Advance proxies to trial step `alpha[i_b]` and evaluate exact trial pose defect against `rigid_dofs.x`."""
         n_envs = self.proxies_state.pos.shape[1]
         for i_p, i_b in qd.ndrange(self.proxies_info.link_idx.shape[0], n_envs):
@@ -1003,7 +1003,7 @@ class RigidContactProxySystem:
                     qd.atomic_add(self.proxies_envs.penalty_trial[i_b], penalty)
 
     @qd.func(requires_top_level=True)
-    def func_commit_solve(self, envs: NewtonEnvsState, errno: qd.Tensor):
+    def func_commit_solve(self, envs: NewtonEnvsState, errno: qd.Tensor, dynamic: qd.RuntimeTyped):
         """Restore proxy poses to start-of-solve values in any failed environment."""
         for i_p, i_b in qd.ndrange(*self.proxies_state.pos.shape):
             if errno[i_b] != 0:
@@ -1200,7 +1200,7 @@ class RigidContactProxySystem:
                 self.proxies_envs.penalty[i_b] = 0.0
 
     @qd.func(requires_top_level=True)
-    def func_limit_direction(self, envs: NewtonEnvsState, dof_handlers: qd.template()):
+    def func_limit_direction(self, envs: NewtonEnvsState, dof_handlers: qd.template(), dynamic: qd.RuntimeTyped):
         """Apply FK-defect prefix cap across all DOF handlers and publish proxy vertex sweeps."""
         n_envs = self.proxies_envs.fk_alpha.shape[0]
         for i_b in range(n_envs):
@@ -1226,7 +1226,7 @@ class RigidContactProxySystem:
                 if self.proxies_envs.fk_alpha[i_b] < 1.0:
                     envs.is_converged[i_b] = False
 
-        dof_handlers.func_scale_direction(envs.is_active, self.proxies_envs.fk_alpha)
+        dof_handlers.func_scale_direction(envs.is_active, self.proxies_envs.fk_alpha, dynamic)
 
         for i_pv, i_b in qd.ndrange(self.proxy_vertices_info.proxy_idx.shape[0], n_envs):
             vertex_start = self.proxies_info.vertex_start[None]
