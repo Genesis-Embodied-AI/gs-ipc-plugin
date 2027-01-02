@@ -33,11 +33,6 @@ import numpy as np
 import quadrants as qd
 
 import genesis as gs
-from gs_ipc.numerics.dynamic_exclusive_sum import (
-    DynamicExclusiveSumScratch,
-    dynamic_exclusive_sum_sizes,
-    func_dynamic_exclusive_sum,
-)
 from genesis.utils.data import (
     ENVS,
     ConfigItem,
@@ -51,6 +46,12 @@ from genesis.utils.data import (
 )
 from genesis.utils.misc import qd_destroy_data, qd_to_numpy
 from genesis.utils.simt import qd_segmented_min, qd_segmented_sum, qd_slot_neighbors
+from gs_ipc.numerics.dynamic_exclusive_sum import (
+    DynamicExclusiveSumScratch,
+    dynamic_exclusive_sum_sizes,
+    func_dynamic_exclusive_sum,
+)
+from gs_ipc.utils import DynamicSlot
 
 from .dop_bvh import (
     DOP_HITS,
@@ -708,16 +709,34 @@ class EFBroadPhase:
         self._is_thread_query = False
         self.queries = DOPBVHQueries(sizes={DOP_QUERIES: n_edges, DOP_TREES: n_envs})
         self.groups_queries = DOPBVHQueries(sizes={DOP_QUERIES: n_groups, DOP_TREES: n_envs})
-        # Every group meets itself
-        self.groups_hits = DOPBVHHits(sizes={DOP_HITS: n_envs * n_groups})
-        # The hits and sub-pairs include the pairs the tests downstream reject, so they start above the pairs
-        self.hits = DOPBVHHits(sizes={DOP_HITS: 4 * pair_capacity})
-        self.sub_pairs = EFSubPairs(sizes={EF_SUB_PT: 2 * pair_capacity, EF_SUB_EE: 2 * pair_capacity})
+        # Every group meets itself; hits and sub-pairs include rejected candidates, so they start above the pairs
+        self._dynamic_slot = DynamicSlot(
+            BroadPhaseDynamic(
+                groups_hits=DOPBVHHits(sizes={DOP_HITS: n_envs * n_groups}),
+                hits=DOPBVHHits(sizes={DOP_HITS: 4 * pair_capacity}),
+                sub_pairs=EFSubPairs(sizes={EF_SUB_PT: 2 * pair_capacity, EF_SUB_EE: 2 * pair_capacity}),
+            )
+        )
+
+    @property
+    def groups_hits(self) -> DOPBVHHits:
+        """Current dynamically grown group-query hits buffer."""
+        return self._dynamic_slot.value.groups_hits
+
+    @property
+    def hits(self) -> DOPBVHHits:
+        """Current dynamically grown edge-query hits buffer."""
+        return self._dynamic_slot.value.hits
+
+    @property
+    def sub_pairs(self) -> EFSubPairs:
+        """Current dynamically grown PT and EE sub-pairs buffer."""
+        return self._dynamic_slot.value.sub_pairs
 
     @property
     def dynamic(self) -> BroadPhaseDynamic:
         """Current dynamically grown hit and sub-pair buffers for kernel launch."""
-        return BroadPhaseDynamic(self.groups_hits, self.hits, self.sub_pairs)
+        return self._dynamic_slot.value
 
     def iter_fixed_data(self) -> Iterator[DataItem | ConfigItem]:
         """Yield fixed-size Data structs owned by the broad phase (freed by Simulator.destroy)."""
@@ -726,7 +745,8 @@ class EFBroadPhase:
 
     def destroy_dynamic(self) -> None:
         """Free the dynamically grown hit and sub-pair buffers."""
-        for struct in (self.groups_hits, self.hits, self.sub_pairs):
+        bundle = self._dynamic_slot.value
+        for struct in (bundle.groups_hits, bundle.hits, bundle.sub_pairs):
             for _, array in iter_state_arrays(struct):
                 qd_destroy_data(array)
 
@@ -747,24 +767,30 @@ class EFBroadPhase:
         `EF_GROW_FACTOR` times its capacity. After queries stopped short, the next run queries on one thread each.
         """
         self._is_thread_query = n_truncated > 0
+        bundle = self._dynamic_slot.value
         counts = (n_groups_hits, n_hits, n_sub_pt, n_sub_ee)
         capacities = (
-            self.groups_hits.hits_idx.shape[0],
-            self.hits.hits_idx.shape[0],
-            self.sub_pairs.pt_idx.shape[0],
-            self.sub_pairs.ee_idx.shape[0],
+            bundle.groups_hits.hits_idx.shape[0],
+            bundle.hits.hits_idx.shape[0],
+            bundle.sub_pairs.pt_idx.shape[0],
+            bundle.sub_pairs.ee_idx.shape[0],
         )
         capacities_grown = tuple(
             max(count, math.ceil(capacity * EF_GROW_FACTOR)) if count > capacity else capacity
             for count, capacity in zip(counts, capacities)
         )
-        if capacities_grown[0] > capacities[0]:
-            self._retire(self.groups_hits)
-            self.groups_hits = DOPBVHHits(sizes={DOP_HITS: capacities_grown[0]})
-        if capacities_grown[1] > capacities[1]:
-            self._retire(self.hits)
-            self.hits = DOPBVHHits(sizes={DOP_HITS: capacities_grown[1]})
-        if capacities_grown[2:] != capacities[2:]:
-            self._retire(self.sub_pairs)
-            self.sub_pairs = EFSubPairs(sizes={EF_SUB_PT: capacities_grown[2], EF_SUB_EE: capacities_grown[3]})
+        if capacities_grown != capacities:
+            groups_hits = bundle.groups_hits
+            hits = bundle.hits
+            sub_pairs = bundle.sub_pairs
+            if capacities_grown[0] > capacities[0]:
+                self._retire(groups_hits)
+                groups_hits = DOPBVHHits(sizes={DOP_HITS: capacities_grown[0]})
+            if capacities_grown[1] > capacities[1]:
+                self._retire(hits)
+                hits = DOPBVHHits(sizes={DOP_HITS: capacities_grown[1]})
+            if capacities_grown[2:] != capacities[2:]:
+                self._retire(sub_pairs)
+                sub_pairs = EFSubPairs(sizes={EF_SUB_PT: capacities_grown[2], EF_SUB_EE: capacities_grown[3]})
+            self._dynamic_slot.value = BroadPhaseDynamic(groups_hits=groups_hits, hits=hits, sub_pairs=sub_pairs)
         return capacities_grown != capacities or self._is_thread_query

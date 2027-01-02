@@ -7,6 +7,9 @@ import numpy as np
 import quadrants as qd
 
 import genesis as gs
+from genesis.utils.data import ConfigItem, Data, DataItem, DataKind, Size, field, iter_data, iter_state_arrays
+from genesis.utils.misc import qd_destroy_data, qd_isfinite, qd_to_numpy
+from gs_ipc.contact import ContactPair
 from gs_ipc.ipc.adhesion import (
     func_adhesion_beta_rate,
     func_adhesion_normal_energy,
@@ -32,9 +35,7 @@ from gs_ipc.ipc.friction import (
     func_point_triangle_friction_frame,
 )
 from gs_ipc.numerics.newton import NEWTON_ERROR_CODE
-from gs_ipc.contact import ContactPair
-from genesis.utils.data import ConfigItem, Data, DataItem, DataKind, Size, field, iter_data, iter_state_arrays
-from genesis.utils.misc import qd_destroy_data, qd_isfinite, qd_to_numpy
+from gs_ipc.utils import DynamicSlot
 
 from .contact_system import (
     CONTACT_ELEMENTS,
@@ -163,12 +164,12 @@ class IPCContactModel:
     has_sticky_normals = False
 
     def __init__(self) -> None:
-        self._empty_adhesion_slots = AdhesionSlots(unused=True)
+        self._adhesion_slots_slot: DynamicSlot[AdhesionSlots] = DynamicSlot(AdhesionSlots(unused=True))
 
     @property
     def adhesion_slots_dynamic(self) -> "AdhesionSlots":
         """Current dynamically grown adhesion hash-table slots for kernel launch."""
-        return self._empty_adhesion_slots
+        return self._adhesion_slots_slot.value
 
     def iter_fixed_data(self) -> Iterator[DataItem | ConfigItem]:
         """Yield the fixed-size Data structs owned by the model, none."""
@@ -566,22 +567,29 @@ class RCCAdhesiveContactModel(IPCContactModel):
         element_pairs_info.sticky_mask.from_numpy(sticky_masks)
         self.has_sticky_normals = bool((sticky_masks != 0xF).any())
         self.adhesion_status = AdhesionStatus()
-        self.adhesion_slots: AdhesionSlots | None = None
+        self._adhesion_slots_slot: DynamicSlot[AdhesionSlots | None] = DynamicSlot(None)
         # FIXME: quadrants#1074 - keep retired Data structs alive with freed arrays until destroy()
         self._retired: list[Data] = []
         self._alloc_slots(INIT_ADHESION_SLOTS_PER_ENV * n_envs)
 
+    @property
+    def adhesion_slots(self) -> AdhesionSlots | None:
+        """Current dynamically grown adhesion hash-table slots."""
+        return self._adhesion_slots_slot.value
+
     def _alloc_slots(self, capacity: int) -> None:
         adhesion_slots = AdhesionSlots(sizes={ADHESION_SLOTS: 1 << (capacity - 1).bit_length()})
-        if self.adhesion_slots is None:
+        prev_slots = self._adhesion_slots_slot.value
+        if prev_slots is None:
             kernel_init_adhesion_slots(adhesion_slots, self.adhesion_status)
         else:
-            slots = self.adhesion_slots
-            kernel_rehash_adhesion_slots(slots.key, slots.beta, slots.ttl, adhesion_slots, self.adhesion_status)
-            for _, array in iter_state_arrays(slots):
+            kernel_rehash_adhesion_slots(
+                prev_slots.key, prev_slots.beta, prev_slots.ttl, adhesion_slots, self.adhesion_status
+            )
+            for _, array in iter_state_arrays(prev_slots):
                 qd_destroy_data(array)
-            self._retired.append(slots)
-        self.adhesion_slots = adhesion_slots
+            self._retired.append(prev_slots)
+        self._adhesion_slots_slot.value = adhesion_slots
 
     def grow(self) -> bool:
         """Resize the adhesion table if the last claim of slots overflowed it, and tell whether it did.
@@ -602,8 +610,9 @@ class RCCAdhesiveContactModel(IPCContactModel):
     @property
     def adhesion_slots_dynamic(self) -> AdhesionSlots:
         """Current dynamically grown adhesion hash-table slots for kernel launch."""
-        assert self.adhesion_slots is not None
-        return self.adhesion_slots
+        slots = self._adhesion_slots_slot.value
+        assert slots is not None
+        return slots
 
     def iter_fixed_data(self) -> Iterator[DataItem | ConfigItem]:
         """Yield fixed-size Data structs owned by the model (freed by Simulator.destroy)."""
@@ -612,8 +621,10 @@ class RCCAdhesiveContactModel(IPCContactModel):
 
     def destroy(self) -> None:
         """Free the adhesion table and clear retired struct references."""
-        for _, array in iter_state_arrays(self.adhesion_slots):
-            qd_destroy_data(array)
+        slots = self._adhesion_slots_slot.value
+        if slots is not None:
+            for _, array in iter_state_arrays(slots):
+                qd_destroy_data(array)
         self._retired.clear()
 
     @qd.func

@@ -175,9 +175,9 @@ class DOPBVHHits(Data, kind=DataKind.SCRATCH):
     on one thread each, which is complete.
     """
 
-    hits_idx: qd.Tensor = field((int, 3), shape=(DOP_HITS,))
-    n_hits: qd.Tensor = field(int, shape=())
-    n_truncated: qd.Tensor = field(int, shape=())
+    hits_idx: qd.Tensor = field((int, 3), shape=(DOP_HITS,), ndarray=True)
+    n_hits: qd.Tensor = field(int, shape=(), ndarray=True)
+    n_truncated: qd.Tensor = field(int, shape=(), ndarray=True)
 
 
 class DOPBVHData(NamedTuple):
