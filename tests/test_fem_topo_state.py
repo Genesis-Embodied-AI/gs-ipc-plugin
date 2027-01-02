@@ -211,7 +211,7 @@ class _Harness:
 
     def commit(self, transforms: dict[tuple[int, int], topo.TopoTransform]) -> dict[tuple[int, int], object]:
         assert self.registry is not None and self.cow is not None
-        vals, cnts, snaps = {}, {}, {}
+        vals, cnts, snaps, derived_map = {}, {}, {}, {}
         for (r, e), tr in transforms.items():
             tp = self.registry.get_topology(r, e)
             v = topo.validate_entity_transform(tr, tp.n_verts, tp.n_tris, tp.rest_pos, tp.tris)
@@ -222,13 +222,20 @@ class _Harness:
             )
             et, ed, ep = d.triangles_verts_idx, d.edges_verts_idx, int(self.registry.env_epoch[e].item()) + 1
             snap = topo.EntityTopology(v.n_new_verts, v.n_new_tris, et, ed, v.new_rest_pos, ep, False)
-            vals[(r, e)], cnts[(r, e)], snaps[(r, e)] = v, (snap.n_verts, snap.n_tris, len(ed)), snap
+            vals[(r, e)], cnts[(r, e)], snaps[(r, e)], derived_map[(r, e)] = (
+                v,
+                (snap.n_verts, snap.n_tris, len(ed)),
+                snap,
+                d,
+            )
         with torch.inference_mode(False), torch.no_grad():
             cp = qd_to_torch(self.fem_solver.fem_state.vertices.pos, copy=False)
             cv = qd_to_torch(self.fem_solver.fem_state.vertices.vel, copy=False)
         self.registry.begin_batch(cnts, snaps)
         vc = self.fem_solver.vertex_constraints
-        self.cow.stage_commit(vals, current_clean_pos=cp, current_clean_vel=cv, clean_constraints_reader=vc)
+        self.cow.stage_commit(
+            vals, current_clean_pos=cp, current_clean_vel=cv, clean_constraints_reader=vc, derived_shells=derived_map
+        )
         self.registry.commit_batch()
         self.cow.commit_staged()
         return vals
@@ -449,6 +456,31 @@ def test_zero_alloc_commit_validation_narrow_int_and_inference(tmp_path):
         if gs.device.type != "cpu":
             with pytest.raises(TypeError):
                 cow.set_vertex_constraints(1, 1, gv.cpu(), gp)
+        dup_v = torch.zeros((4096,), dtype=gs.tc_int, device=gs.device)
+        dup_t = torch.arange(4096, dtype=gs.tc_float, device=gs.device)[:, None].expand(4096, 3).contiguous()
+        for _ in range(25):
+            cow.set_vertex_constraints(1, 1, dup_v, dup_t)
+            np.testing.assert_array_equal(
+                cow.get_region_constraints(1, 1).target_pos[0].cpu().numpy(), np.array([4095.0, 4095.0, 4095.0])
+            )
+        mix_v = _dt([2, 0, 2, 1, 0], gs.tc_int)
+        mix_t = _dt([[1, 0, 0], [2, 0, 0], [3, 0, 0], [4, 0, 0], [5, 0, 0]], gs.tc_float)
+        cow.set_vertex_constraints(
+            1,
+            1,
+            mix_v,
+            mix_t,
+            is_soft_constraint=_dt([False, False, True, False, True], torch.bool),
+            stiffness=_dt([1, 2, 30, 4, 50], gs.tc_float),
+        )
+        mc = cow.get_region_constraints(1, 1)
+        np.testing.assert_array_equal(
+            mc.target_pos[:3].cpu().numpy(), np.array([[5, 0, 0], [4, 0, 0], [3, 0, 0]], dtype=gs.np_float)
+        )
+        assert mc.is_soft_constraint[:3].cpu().tolist() == [True, False, True]
+        assert mc.constraint_stiffness[:3].cpu().tolist() == [50.0, 4.0, 30.0]
+        cow.remove_vertex_constraints(1, 1, mix_v)
+        assert not bool(cow.get_region_constraints(1, 1).has_constraint[:3].any().item())
         with torch.inference_mode():
             tr_inf = _tr_split(ra, ta, [0])
             assert tr_inf.matrix(topo.VERT).row.is_inference()
@@ -465,7 +497,7 @@ def test_zero_alloc_commit_validation_narrow_int_and_inference(tmp_path):
 
 @pytest.mark.no_init
 def test_zero_numpy_and_hygiene_static_gate():
-    """Verify zero NumPy in fem_topo_state.py, zero hasattr/except Exception, and pure ASCII in PR 3 gs_ipc files."""
+    """Verify zero NumPy in fem_topo_state.py, zero hasattr/except Exception/BaseException, and pure ASCII."""
     root, src = Path(fts.__file__).resolve().parents[2], Path(fts.__file__).read_text(encoding="utf-8")
     for pat in (r"\bimport\s+numpy\b", r"\bfrom\s+numpy\b", r"\bnp\.", r"\bqd_to_numpy\b", r"\bfrom_numpy\b"):
         assert re.search(pat, src) is None, f"Forbidden NumPy pattern {pat}"
@@ -474,4 +506,5 @@ def test_zero_numpy_and_hygiene_static_gate():
     for rel in (*(f"gs_ipc/coupler/{f}" for f in rels), "gs_ipc/numerics/newton.py", "gs_ipc/numerics/newton_rows.py"):
         txt = (root / rel).read_text(encoding="utf-8")
         assert all(ord(ch) < 128 for ch in txt), f"Non-ASCII in {rel}"
-        assert re.search(r"\bhasattr\s*\(", txt) is None and re.search(r"\bexcept\s+Exception\b", txt) is None
+        assert re.search(r"\bhasattr\s*\(", txt) is None
+        assert re.search(r"\bexcept\s+(Exception|BaseException)\b", txt) is None

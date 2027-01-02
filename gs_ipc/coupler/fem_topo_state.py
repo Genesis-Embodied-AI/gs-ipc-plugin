@@ -26,7 +26,12 @@ from gs_ipc.topo import CowColumn, CowColumnDynamic, RangeWorkSchedule, RangeWor
 from gs_ipc.topo.transform import _device_key, _to_normal_tensor
 
 from . import fem_terms as ft
-from .fem_system import VERTEX_CONSTRAINT_STRENGTH_RATIO, FEMShell, FEMSystem
+from .fem_system import (
+    VERTEX_CONSTRAINT_STRENGTH_RATIO,
+    FEMShell,
+    FEMSystem,
+    func_predict_fem_vertex_constraint,
+)
 
 FEM_COW_REGIONS = Size("fem_cow_regions")
 _INT_DTYPES = (torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64)
@@ -216,8 +221,7 @@ def _migrate_constraints(tr: topo.ValidatedTransform, old: CleanVertexConstraint
         return CleanVertexConstraints(inh.to(gs.tc_bool), soft_o, vals[0], vals[1], lnk_o, vals[2])
 
 
-def _derived_geom(pos: torch.Tensor, tris: torch.Tensor, s: FEMShell, v_off: int = 0) -> tuple[torch.Tensor, ...]:
-    d = topo.derive_shell_region(pos, tris, thickness=s.thickness, rho=s.rho, bending=s.bending, bending_E=s.bending_E)
+def _pack_derived_geom(d: topo.DerivedShellRegion, s: FEMShell, v_off: int = 0) -> tuple[torch.Tensor, ...]:
     n_t, dev = len(d.triangles_verts_idx), gs.device
     mk = torch.tensor([s.E / 2.0, s.shear_modulus / 2.0, s.strain_limit_multiplier], dtype=gs.tc_float, device=dev)
     tp = torch.cat((d.triangles_volume[:, None], mk[None, :].expand(n_t, 3)), dim=-1).contiguous()
@@ -225,6 +229,11 @@ def _derived_geom(pos: torch.Tensor, tris: torch.Tensor, s: FEMShell, v_off: int
     q = (d.quadratic_hinges_verts_idx + v_off, d.quadratic_hinges_bending_form, d.quadratic_hinges_stiffness)
     dh = (d.dihedral_hinges_verts_idx + v_off, dp.contiguous())
     return (d.vertices_mass, d.triangles_verts_idx + v_off, d.triangles_rest_inv, tp, *q, *dh)
+
+
+def _derived_geom(pos: torch.Tensor, tris: torch.Tensor, s: FEMShell, v_off: int = 0) -> tuple[torch.Tensor, ...]:
+    d = topo.derive_shell_region(pos, tris, thickness=s.thickness, rho=s.rho, bending=s.bending, bending_E=s.bending_E)
+    return _pack_derived_geom(d, s, v_off=v_off)
 
 
 def _build_region_templates(shells: Sequence[FEMShell]) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
@@ -429,6 +438,7 @@ class FEMTopoState:
         current_clean_pos: torch.Tensor | None = None,
         current_clean_vel: torch.Tensor | None = None,
         clean_constraints_reader: (FEMVertexConstraints | Callable[[int], CleanVertexConstraints] | None) = None,
+        derived_shells: Mapping[tuple[int, int], topo.DerivedShellRegion] | None = None,
     ) -> None:
         """Stage a transactional topology commit across `(region, env)` transforms on `gs.device`."""
         assert self._staged is None
@@ -443,6 +453,7 @@ class FEMTopoState:
         for name, t in (("current_clean_pos", current_clean_pos), ("current_clean_vel", current_clean_vel)):
             if t is not None and _require_dev(t, name, "float").shape != exp:
                 raise ValueError(f"{name} must have shape {exp}, got {tuple(t.shape)}.")
+        staged_ok = False
         try:
             with torch.inference_mode(False), torch.no_grad():
                 p_mut, p_sh = self.env_is_mutated.clone(), self._geom_is_shared.clone()
@@ -474,17 +485,24 @@ class FEMTopoState:
                         sp = (tr.wv_row, tr.wv_col, tr.wv_val, tr.n_new_verts)
                         np_t = topo.apply_coo_spmv(*sp, op).to(gs.tc_float)
                         nv_t = topo.apply_coo_spmv(*sp, ov).to(gs.tc_float)
-                        assert self._region_shells[r] is not None
-                        geom = _derived_geom(tr.new_rest_pos, tr.new_tris, self._region_shells[r])
+                        s = self._region_shells[r]
+                        assert s is not None
+                        d_shell = None if derived_shells is None else derived_shells.get((r, env))
+                        geom = (
+                            _pack_derived_geom(d_shell, s)
+                            if d_shell is not None
+                            else _derived_geom(tr.new_rest_pos, tr.new_tris, s)
+                        )
                         self._stage_node_slice(r, env, np_t, nv_t, _migrate_constraints(tr, oc))
                         self._stage_pairs(r, env, _GEOM_NAMES, geom)
                         p_sh[r, env] = False
                         for pc, idx in zip(p_cnt, (0, 1, 4, 7)):
                             pc[r, env] = len(geom[idx])
                 self._stage_schedules_and_prepare(p_mut, p_sh, p_cnt)
-        except BaseException:
-            self.abort_staged()
-            raise
+                staged_ok = True
+        finally:
+            if not staged_ok:
+                self.abort_staged()
 
     def commit_staged(self) -> None:
         """Atomically publish all staged CoW columns, work schedules, and DOF layout tables with zero allocations."""
@@ -540,9 +558,7 @@ class FEMTopoState:
 
     def _validate_verts(self, r: int, b: int, verts_idx: torch.Tensor) -> torch.Tensor:
         hi = int(self._counts[0][r, b].item()) - 1
-        return _check_bounds_i64(_require_dev(verts_idx, "verts_idx", "int").reshape(-1), "verts_idx", 0, hi).to(
-            gs.tc_int
-        )
+        return _check_bounds_i64(_require_dev(verts_idx, "verts_idx", "int").reshape(-1), "verts_idx", 0, hi)
 
     def set_vertex_constraints(
         self,
@@ -559,8 +575,8 @@ class FEMTopoState:
         """Set or overwrite vertex constraints on a mutated environment's region in place on `gs.device`."""
         self._check_slot(region, env)
         with torch.inference_mode(False), torch.no_grad():
-            vt = self._validate_verts(region, env, verts_idx).contiguous()
-            n_sel, dev = len(vt), gs.device
+            v64 = self._validate_verts(region, env, verts_idx)
+            n_sel, dev = len(v64), gs.device
             hi_l = 0x7FFFFFFF if self._links_state is None else min(0x7FFFFFFF, self._links_state.pos.shape[0] - 1)
             if isinstance(link_idx, int) and not isinstance(link_idx, bool):
                 if not (-1 <= link_idx <= hi_l):
@@ -579,7 +595,18 @@ class FEMTopoState:
             loc_t = _bcast(z3 if link_local_pos is None else link_local_pos, n_sel, (3,), "float", gs.tc_float, "loc")
             if n_sel == 0:
                 return
-            zi = torch.zeros((n_sel,), dtype=gs.tc_int, device=dev)
+            if n_sel > 1:
+                uniq, inv = torch.unique(v64, return_inverse=True)
+                if len(uniq) < n_sel:
+                    order = torch.arange(n_sel, device=dev, dtype=torch.int64)
+                    last_pos = torch.full((len(uniq),), -1, dtype=torch.int64, device=dev)
+                    last_pos.scatter_reduce_(0, inv, order, reduce="amax", include_self=False)
+                    v64 = v64[last_pos]
+                    tgt_t, soft_t, stiff_t, link_t, loc_t = (
+                        t[last_pos].contiguous() for t in (tgt_t, soft_t, stiff_t, link_t, loc_t)
+                    )
+            vt = v64.to(gs.tc_int).contiguous()
+            zi = torch.zeros((len(vt),), dtype=gs.tc_int, device=dev)
             meta = torch.stack((torch.ones_like(zi), soft_t.to(gs.tc_int), zi, link_t), -1)
             scal, vec3 = torch.stack((stiff_t, torch.zeros_like(stiff_t)), -1), torch.stack((tgt_t, loc_t), 1)
             _kernel_write_cow_constraints(region, env, self.n_envs, vt, meta, scal, vec3, self.dynamic)
@@ -591,7 +618,8 @@ class FEMTopoState:
             n_rv, dev = int(self._counts[0][region, env].item()), gs.device
             vt = torch.arange(n_rv, dtype=gs.tc_int, device=dev)
             if verts_idx is not None:
-                vt = self._validate_verts(region, env, verts_idx).contiguous()
+                v64 = self._validate_verts(region, env, verts_idx)
+                vt = (torch.unique(v64) if len(v64) > 1 else v64).to(gs.tc_int).contiguous()
             if len(vt) == 0:
                 return
             meta = torch.tensor([[0, 0, 0, -1]], dtype=gs.tc_int, device=dev).expand(len(vt), 4).contiguous()
@@ -869,26 +897,28 @@ class FEMCowHandlers:
             _cow_set(fd.aux_pos, r, b, k, n_e, aux)
             meta, scal = _cow(fd.con_meta, r, b, k, n_e), _cow(fd.con_scalars, r, b, k, n_e)
             cv3 = _cow(fd.con_vec3, r, b, k, n_e)
-            is_kin, is_fix, tgt, cmass = False, False, pos, gs.qd_float(0.0)
-            if meta[0] != 0:
-                tgt = cv3[0, :]
-                if qd.static(self._has_links_state):
-                    if meta[3] >= 0:
-                        lp, lq = self._links_state.pos[meta[3], b], self._links_state.quat[meta[3], b]
-                        tgt = lp + gu.qd_transform_by_quat(cv3[1, :], lq)
-                if meta[1] != 0:
-                    cmass = dt * dt * scal[0]
-                else:
-                    is_kin = True
-                    cmass = self._info.constraint_strength_ratio[None] * _cow(fd.node_mass, r, b, k, n_e)
-                    pin_d = self._info.constraint_pin_dist[None]
-                    is_fix = (pos - tgt).norm_sqr() < pin_d * pin_d
+            tgt, is_fix, is_kin, cmass, pos_next = func_predict_fem_vertex_constraint(
+                dt,
+                _cow(fd.node_mass, r, b, k, n_e),
+                pos,
+                meta[0] != 0,
+                meta[1] != 0,
+                scal[0],
+                cv3[0, :],
+                meta[3],
+                cv3[1, :],
+                b,
+                self._links_state,
+                self._has_links_state,
+                self._info.constraint_strength_ratio[None],
+                self._info.constraint_pin_dist[None],
+            )
             cv3[0, :], meta[2], scal[1] = tgt, gs.qd_int(is_kin), cmass
             _cow_set(fd.con_vec3, r, b, k, n_e, cv3)
             _cow_set(fd.con_meta, r, b, k, n_e, meta)
             _cow_set(fd.con_scalars, r, b, k, n_e, scal)
             _cow_set(fd.is_fixed, r, b, k, n_e, is_fix)
-            _cow_set(fd.pos_next, r, b, k, n_e, pos)
+            _cow_set(fd.pos_next, r, b, k, n_e, pos_next)
             _cow_set(fd.displacement, r, b, k, n_e, qd.Vector.zero(gs.qd_float, 3))
 
     @qd.func
