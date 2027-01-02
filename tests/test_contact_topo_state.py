@@ -586,15 +586,24 @@ def test_zero_alloc_commit_inference_mode_and_validation():
     with torch.inference_mode():
         topo = ct.ContactTopoState(2, 0.01, (r0, r1), _dev_t([[0.1]]), _dev_t([[1e5]]))
         try:
-            vt = _split_quad_vt(rp1, tr1)
-            ds = cow_t.derive_shell_region(
-                vt.new_rest_pos, vt.new_tris, thickness=0.001, rho=1000.0, bending=None, bending_E=0.0
-            )
-            # R2-2: mismatched or non-DerivedShellRegion derived_shells raises ValueError with untouched state
-            with pytest.raises(ValueError):
-                topo.stage_commit({(1, 0): _id_vt(rp1, tr1)}, derived_shells={(1, 0): ds})
-            with pytest.raises(ValueError):
-                topo.stage_commit({(1, 0): vt}, derived_shells={(1, 0): "bad"})
+            vt, id_vt = _split_quad_vt(rp1, tr1), _id_vt(rp1, tr1)
+            ds_kw = dict(thickness=0.001, rho=1000.0, bending=None, bending_E=0.0)
+            ds = cow_t.derive_shell_region(vt.new_rest_pos, vt.new_tris, **ds_kw)
+            ds_id = cow_t.derive_shell_region(id_vt.new_rest_pos, id_vt.new_tris, **ds_kw)
+            ds_scaled = cow_t.derive_shell_region(0.5 * vt.new_rest_pos, vt.new_tris, **ds_kw)
+            # R2-2 / R3-1: mismatched, scaled, wrong-dtype/device/shape, or non-DerivedShellRegion raises ValueError
+            bad_ds_cases = [
+                (id_vt, ds),
+                (vt, "bad"),
+                (vt, ds_scaled),
+                (vt, ds._replace(vertices_mass=ds.vertices_mass.to(torch.float32))),
+                (id_vt, ds_id._replace(vertices_mass=ds_id.vertices_mass.reshape(4, 1))),
+            ]
+            if gs.device.type != "cpu":
+                bad_ds_cases.append((vt, ds._replace(vertices_mass=ds.vertices_mass.cpu())))
+            for bad_vt, bad_ds in bad_ds_cases:
+                with pytest.raises(ValueError):
+                    topo.stage_commit({(1, 0): bad_vt}, derived_shells={(1, 0): bad_ds})
             assert topo._staged_meta is None and not bool(topo.env_is_mutated[0].item())
             assert int(topo.n_verts[1, 0].item()) == 4
             topo.stage_commit({(1, 0): vt}, derived_shells={(1, 0): ds})
