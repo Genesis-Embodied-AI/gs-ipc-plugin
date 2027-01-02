@@ -5,13 +5,11 @@ from typing import Generic, TypeVar
 T = TypeVar("T")
 
 
+# FIXME: quadrants#1297 - container-alias detection walks unread host attributes on `@qd.data_oriented` arguments and
+# freezes their initial object IDs on first launch, so replacing a dynamically grown buffer changes the alias key and
+# triggers a full kernel recompilation. Store dynamically grown structs in this plain wrapper until fixed.
 class DynamicSlot(Generic[T]):
-    """Mutable host-side holder for dynamically grown Data structs owned by a `@qd.data_oriented` system.
-
-    Kept as a plain Python object (neither a dataclass nor `@qd.data_oriented`) so Quadrants's container-alias walker
-    ignores it on the owner and growing a buffer passed through a runtime-typed bundle never changes kernel
-    specialization keys.
-    """
+    """Mutable host-side holder for dynamically grown Data structs owned by a `@qd.data_oriented` system."""
 
     __slots__ = ("value",)
 
