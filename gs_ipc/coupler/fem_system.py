@@ -47,9 +47,11 @@ class FEMShell(NamedTuple):
     v_start: int
     thickness: float
     rho: float
+    model: str
     E: float
+    nu: float
     shear_modulus: float
-    bending: str
+    bending: str | None
     bending_E: float
     strain_limit_multiplier: float
     contact_thickness: float
@@ -84,12 +86,18 @@ class FEMTetRest(NamedTuple):
 class FEMShellRest(NamedTuple):
     """Host-built shell rest arrays of the FEM nodes and of the elements of every FEM energy term."""
 
-    triangles_verts_idx: np.ndarray
-    triangles_rest_inv: np.ndarray
-    triangles_volume: np.ndarray
-    triangles_stretch_stiffness: np.ndarray
-    triangles_shear_stiffness: np.ndarray
-    triangles_strain_limit_multiplier: np.ndarray
+    bw_triangles_verts_idx: np.ndarray
+    bw_triangles_rest_inv: np.ndarray
+    bw_triangles_volume: np.ndarray
+    bw_triangles_stretch_stiffness: np.ndarray
+    bw_triangles_shear_stiffness: np.ndarray
+    bw_triangles_strain_limit_multiplier: np.ndarray
+    stvk_triangles_verts_idx: np.ndarray
+    stvk_triangles_rest_inv: np.ndarray
+    stvk_triangles_volume: np.ndarray
+    stvk_triangles_mu: np.ndarray
+    stvk_triangles_lam: np.ndarray
+    stvk_triangles_strain_limit_stiffness: np.ndarray
     quadratic_hinges_verts_idx: np.ndarray
     quadratic_hinges_bending_form: np.ndarray
     quadratic_hinges_stiffness: np.ndarray
@@ -116,7 +124,9 @@ def build_fem_shell_rest(shells: list[FEMShell]) -> FEMShellRest:
         rotations = gu.z_to_R(unit_normals).swapaxes(-1, -2)
         rotations[unit_normals[:, 2] + 1.0 < 1e-12] = np.diag([-1.0, -1.0, 1.0])
         rest_edges = np.stack((rotations @ edge_a[..., None], rotations @ edge_b[..., None]), axis=-1)[:, :2, 0]
+        rest_inv = np.linalg.inv(rest_edges)
         thickness = shell.thickness
+        volume = 2.0 * areas * thickness
         vertices_mass = np.zeros(len(pos), dtype=gs.np_float)
         np.add.at(vertices_mass, tris, (2.0 * thickness * shell.rho / 3.0 * areas)[:, None])
 
@@ -127,7 +137,8 @@ def build_fem_shell_rest(shells: list[FEMShell]) -> FEMShellRest:
         first, second = order[edges_start[edges_count == 2]], order[edges_start[edges_count == 2] + 1]
         edge0, edge1, wing0, wing1 = edges[first, 0], edges[first, 1], corners[first, 2], corners[second, 2]
 
-        rigidity = shell.bending_E * (2.0 * thickness) ** 3 / 12.0
+        bending_nu = shell.nu if shell.model == "stvk" else 0.0
+        rigidity = shell.bending_E * (2.0 * thickness) ** 3 / (12.0 * (1.0 - bending_nu * bending_nu))
         is_bending = shell.bending_E > 0.0
         x_i, x_j, x_k, x_l = pos[edge0], pos[edge1], pos[wing0], pos[wing1]
         cotangents = []
@@ -162,14 +173,39 @@ def build_fem_shell_rest(shells: list[FEMShell]) -> FEMShellRest:
         )
         is_dihedral = (shell.bending == "hinge" and is_bending) & (weight > 0.0)
 
+        empty_verts = np.empty((0, 3), dtype=gs.np_int)
+        empty_rest_inv = np.empty((0, 2, 2), dtype=gs.np_float)
+        empty_scalar = np.empty((0,), dtype=gs.np_float)
+        if shell.model == "stvk":
+            # Plane-stress Lame parameters
+            mu = shell.E / (2.0 * (1.0 + shell.nu))
+            lam = shell.E * shell.nu / (1.0 - shell.nu * shell.nu)
+            strain_limit_stiffness = shell.strain_limit_multiplier * mu
+            bw_args = (empty_verts, empty_rest_inv, empty_scalar, empty_scalar, empty_scalar, empty_scalar)
+            stvk_args = (
+                (tris + shell.v_start).astype(gs.np_int, copy=False),
+                rest_inv.astype(gs.np_float, copy=False),
+                volume.astype(gs.np_float, copy=False),
+                np.full(n_tris, mu, dtype=gs.np_float),
+                np.full(n_tris, lam, dtype=gs.np_float),
+                np.full(n_tris, strain_limit_stiffness, dtype=gs.np_float),
+            )
+        else:
+            assert shell.model == "baraff_witkin"
+            bw_args = (
+                (tris + shell.v_start).astype(gs.np_int, copy=False),
+                rest_inv.astype(gs.np_float, copy=False),
+                volume.astype(gs.np_float, copy=False),
+                np.full(n_tris, shell.E / 2.0, dtype=gs.np_float),
+                np.full(n_tris, shell.shear_modulus / 2.0, dtype=gs.np_float),
+                np.full(n_tris, shell.strain_limit_multiplier, dtype=gs.np_float),
+            )
+            stvk_args = (empty_verts, empty_rest_inv, empty_scalar, empty_scalar, empty_scalar, empty_scalar)
+
         shells_rest.append(
             FEMShellRest(
-                triangles_verts_idx=tris + shell.v_start,
-                triangles_rest_inv=np.linalg.inv(rest_edges),
-                triangles_volume=2.0 * areas * thickness,
-                triangles_stretch_stiffness=np.full(n_tris, shell.E / 2.0, dtype=gs.np_float),
-                triangles_shear_stiffness=np.full(n_tris, shell.shear_modulus / 2.0, dtype=gs.np_float),
-                triangles_strain_limit_multiplier=np.full(n_tris, shell.strain_limit_multiplier, dtype=gs.np_float),
+                *bw_args,
+                *stvk_args,
                 quadratic_hinges_verts_idx=np.stack((edge0, edge1, wing0, wing1), axis=-1)[is_quadratic]
                 + shell.v_start,
                 quadratic_hinges_bending_form=bending_form[is_quadratic],

@@ -1,14 +1,15 @@
 """Cloth, volumetric elastic, and rigid materials for the Incremental Potential Contact (IPC) coupler."""
 
 import math
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
+from pydantic import Field
 import quadrants as qd
 
 import genesis as gs
 import genesis.utils.geom as gu
 from genesis.engine.materials.base import EntityOnly
-from genesis.typing import NonNegativeFloat, PositiveFloat
+from genesis.typing import NonNegativeFloat, PositiveFloat, ValidFloat
 
 from .contact import ContactElement
 
@@ -17,9 +18,9 @@ class IPCCloth(gs.materials.FEM.Cloth):
     """
     Cloth material for thin shell/membrane simulation using the Incremental Potential Contact (IPC) coupler.
 
-    Extends ``gs.materials.FEM.Cloth`` with Baraff-Witkin membrane stretch and shear stiffness, cubic strain limiting
-    under tension, quadratic or dihedral-angle hinge bending, independent contact thickness, and ``ContactTabular``
-    element binding.
+    Extends ``gs.materials.FEM.Cloth`` with plane-stress St. Venant-Kirchhoff (StVK) or Baraff-Witkin membrane
+    elasticity, cubic strain limiting under tension, quadratic or dihedral-angle hinge bending, independent contact
+    thickness, and ``ContactTabular`` element binding.
 
     Parameters
     ----------
@@ -27,14 +28,20 @@ class IPCCloth(gs.materials.FEM.Cloth):
         Young's modulus (Pa), controlling membrane stretch stiffness. Higher values make the cloth less stretchy at the
         cost of stiffer linear solves. Defaults to 1e4.
     nu : float, optional
-        Poisson's ratio (inherited from ``gs.materials.FEM.Cloth``). Defaults to 0.49.
+        Poisson's ratio in ``(-1, 0.5)``, used by the ``"stvk"`` membrane model and flexural rigidity
+        ``D = E_b (2 * thickness)^3 / (12 (1 - nu^2))``. Cannot be set with ``model="baraff_witkin"``. Defaults to 0.49.
     rho : float, optional
         Material density (kg/m^3). Defaults to 200.
     thickness : float, optional
         Half thickness of the shell (m) for mass and bending (full shell thickness is ``2 * thickness``). Defaults to
         0.001.
+    model : str, optional
+        Membrane constitutive model: ``"stvk"`` (isotropic plane-stress St. Venant-Kirchhoff parameterized by ``E`` and
+        ``nu``) or ``"baraff_witkin"`` (anisotropic Poisson-free stretch and shear parameterized by ``E`` and
+        ``shear_modulus``). Defaults to ``"stvk"``.
     shear_modulus : float | None, optional
-        Effective shear modulus of the membrane (Pa) for IPC. If None, uses ``E / 2``. Defaults to None.
+        Effective shear modulus of the membrane (Pa) for ``model="baraff_witkin"``. If None, uses ``E / 2``. Cannot be
+        set with ``model="stvk"``. Defaults to None.
     strain_limit_multiplier : float, optional
         Strength of cubic strain limiting relative to stretch stiffness under tension. Larger values keep the cloth
         closer to inextensible at the cost of a stiffer solve, and 0 disables it. Defaults to 100.
@@ -57,6 +64,8 @@ class IPCCloth(gs.materials.FEM.Cloth):
         of the tabular. Defaults to None.
     """
 
+    model: Literal["stvk", "baraff_witkin"] = "stvk"
+    nu: Annotated[ValidFloat, Field(gt=-1.0, lt=0.5)] = 0.49
     shear_modulus: PositiveFloat | None = None
     strain_limit_multiplier: NonNegativeFloat = 100.0
     bending: Literal["quadratic", "hinge"] | None = "quadratic"
@@ -64,6 +73,16 @@ class IPCCloth(gs.materials.FEM.Cloth):
     contact_thickness: NonNegativeFloat | None = None
     friction_mu: NonNegativeFloat = 0.05
     contact_element: ContactElement | None = None
+
+    def model_post_init(self, context: Any) -> None:
+        if self.model == "stvk" and self.shear_modulus is not None:
+            gs.raise_exception(
+                "IPCCloth with model='stvk' derives shear stiffness from (E, nu); set 'nu' instead of 'shear_modulus'."
+            )
+        if self.model == "baraff_witkin" and "nu" in self.model_fields_set:
+            gs.raise_exception(
+                "IPCCloth with model='baraff_witkin' is Poisson-free; set 'shear_modulus' instead of 'nu'."
+            )
 
 
 class IPCElastic(gs.materials.FEM.Elastic):
@@ -225,14 +244,181 @@ def func_baraff_witkin_gradient_hessian(
 
 
 @qd.func
+def _func_sym_eig_2x2(a: float, b: float, d: float):
+    """
+    Compute the closed-form eigendecomposition of a symmetric 2x2 matrix ``[[a, b], [b, d]]``.
+
+    Returns descending eigenvalues ``(lam1, lam2)`` and an orthogonal 2x2 matrix ``V = [v1, v2]`` whose columns are the
+    corresponding unit eigenvectors with ``det(V) = +1``.
+    """
+    EPS = qd.static(1e-30)
+    shift = 0.5 * (a + d)
+    half_diff = 0.5 * (a - d)
+    radius = qd.sqrt(half_diff * half_diff + b * b)
+    lam1 = shift + radius
+    lam2 = shift - radius
+    v1 = qd.Vector([1.0, 0.0], dt=gs.qd_float)
+    if radius > EPS:
+        if half_diff >= 0.0:
+            v1 = qd.Vector([half_diff + radius, b], dt=gs.qd_float)
+        else:
+            v1 = qd.Vector([b, radius - half_diff], dt=gs.qd_float)
+        v1 = v1 / v1.norm()
+    v2 = qd.Vector([-v1[1], v1[0]], dt=gs.qd_float)
+    return lam1, lam2, qd.Matrix.cols([v1, v2])
+
+
+@qd.func
+def func_svd_3x2(F: qd.types.matrix(3, 2)):
+    """
+    Compute the thin singular value decomposition (SVD) ``F = U diag(sigma) V^T`` of a 3x2 deformation gradient.
+
+    Returns ``(U, sigma, V, u3)`` with orthonormal columns ``U = [u1, u2]``, descending non-negative singular values
+    ``sigma = [s1, s2]``, orthogonal 2x2 ``V``, and left-null normal ``u3 = u1 x u2``.
+    """
+    SIGMA_TOL = qd.static(1e-12)
+    FtF = F.transpose() @ F
+    ev1, ev2, V = _func_sym_eig_2x2(FtF[0, 0], FtF[0, 1], FtF[1, 1])
+    s1 = qd.sqrt(qd.max(ev1, 0.0))
+    s2 = qd.sqrt(qd.max(ev2, 0.0))
+    FV = F @ V
+    u1 = qd.Vector([1.0, 0.0, 0.0], dt=gs.qd_float)
+    if s1 > SIGMA_TOL:
+        u1 = FV[:, 0] / s1
+    u2 = qd.Vector.zero(gs.qd_float, 3)
+    if s2 > SIGMA_TOL:
+        u2 = FV[:, 1] / s2
+    else:
+        axis = qd.Vector([1.0, 0.0, 0.0], dt=gs.qd_float)
+        if qd.abs(u1[0]) >= 0.9:
+            axis = qd.Vector([0.0, 1.0, 0.0], dt=gs.qd_float)
+        u2 = u1.cross(axis)
+        u2 = u2 / u2.norm()
+    u3 = u1.cross(u2)
+    return qd.Matrix.cols([u1, u2]), qd.Vector([s1, s2], dt=gs.qd_float), V, u3
+
+
+@qd.func
+def _func_add_membrane_mode(hessian: qd.types.matrix(6, 6), eig: float, Q: qd.types.matrix(3, 2)):
+    """Accumulate ``max(eig, 0) * vec(Q) vec(Q)^T`` into a 6x6 membrane Hessian in ``vec(F) = [f_u; f_v]``."""
+    out = hessian
+    if eig > 0.0:
+        q = qd.Vector.zero(gs.qd_float, 6)
+        q[0:3] = Q[:, 0]
+        q[3:6] = Q[:, 1]
+        out = out + eig * q.outer_product(q)
+    return out
+
+
+@qd.func
+def func_stvk_shell_energy(F: qd.types.matrix(3, 2), mu: float, lam: float, strain_limit_stiffness: float) -> float:
+    """
+    Compute the plane-stress St. Venant-Kirchhoff (StVK) membrane energy density with optional tension-only cubic
+    strain limiting.
+
+    With Green-Lagrange strain ``E_G = 0.5 (F^T F - I_2)`` and plane-stress Lame parameters
+    ``mu = E / (2 (1 + nu))``, ``lam = E nu / (1 - nu^2)``, the density is
+    ``mu ||E_G||_F^2 + 0.5 lam (tr E_G)^2 + k_sl sum_i max(sigma_i - 1, 0)^3``.
+    """
+    E_G = 0.5 * (F.transpose() @ F - qd.Matrix.identity(gs.qd_float, 2))
+    tr_E = E_G.trace()
+    energy = mu * E_G.norm_sqr() + 0.5 * lam * tr_E * tr_E
+    if strain_limit_stiffness > 0.0:
+        FtF = F.transpose() @ F
+        ev1, ev2, _ = _func_sym_eig_2x2(FtF[0, 0], FtF[0, 1], FtF[1, 1])
+        d1 = qd.max(qd.sqrt(qd.max(ev1, 0.0)) - 1.0, 0.0)
+        d2 = qd.max(qd.sqrt(qd.max(ev2, 0.0)) - 1.0, 0.0)
+        energy = energy + strain_limit_stiffness * (d1 * d1 * d1 + d2 * d2 * d2)
+    return energy
+
+
+@qd.func
+def func_stvk_shell_gradient_hessian(F: qd.types.matrix(3, 2), mu: float, lam: float, strain_limit_stiffness: float):
+    """
+    Compute the gradient and the analytically positive semi-definite (PSD) Hessian of the plane-stress StVK membrane
+    energy density in the deformation gradient.
+
+    Decomposes the 6x6 Hessian in ``vec(F) = [f_u; f_v]`` into its 6 closed-form eigenpairs (Smith et al. 2019): two
+    coupled scaling modes, one in-plane rotation mode, one in-plane flip mode, and two out-of-plane normal modes,
+    clamping negative eigenvalues to zero. Returns the 3x2 gradient and the 6x6 PSD Hessian.
+    """
+    EPS = qd.static(1e-9)
+    INV_SQRT2 = qd.static(1.0 / math.sqrt(2.0))
+    U, sigma, V, u3 = func_svd_3x2(F)
+    s1, s2 = sigma[0], sigma[1]
+
+    ssum = s1 * s1 + s2 * s2 - 2.0
+    g1 = mu * s1 * (s1 * s1 - 1.0) + 0.5 * lam * s1 * ssum
+    g2 = mu * s2 * (s2 * s2 - 1.0) + 0.5 * lam * s2 * ssum
+    P11 = mu * (3.0 * s1 * s1 - 1.0) + 0.5 * lam * (3.0 * s1 * s1 + s2 * s2 - 2.0)
+    P22 = mu * (3.0 * s2 * s2 - 1.0) + 0.5 * lam * (s1 * s1 + 3.0 * s2 * s2 - 2.0)
+    P12 = lam * s1 * s2
+
+    gsl1 = gs.qd_float(0.0)
+    gsl2 = gs.qd_float(0.0)
+    if strain_limit_stiffness > 0.0:
+        if s1 > 1.0:
+            d1 = s1 - 1.0
+            gsl1 = 3.0 * strain_limit_stiffness * d1 * d1
+            g1 = g1 + gsl1
+            P11 = P11 + 6.0 * strain_limit_stiffness * d1
+        if s2 > 1.0:
+            d2 = s2 - 1.0
+            gsl2 = 3.0 * strain_limit_stiffness * d2 * d2
+            g2 = g2 + gsl2
+            P22 = P22 + 6.0 * strain_limit_stiffness * d2
+
+    V_T = V.transpose()
+    gradient = U @ qd.Matrix([[g1, 0.0], [0.0, g2]], dt=gs.qd_float) @ V_T
+
+    ev_scale1, ev_scale2, C = _func_sym_eig_2x2(P11, P12, P22)
+    lam_rot = 0.5 * (P11 + P22)
+    if s1 + s2 > EPS:
+        lam_rot = (g1 + g2) / (s1 + s2)
+
+    lam_flip = mu * (s1 * s1 + s1 * s2 + s2 * s2 - 1.0) + 0.5 * lam * ssum
+    if strain_limit_stiffness > 0.0:
+        if qd.abs(s1 - s2) > EPS:
+            lam_flip = lam_flip + (gsl1 - gsl2) / (s1 - s2)
+        elif s1 > 1.0:
+            lam_flip = lam_flip + 6.0 * strain_limit_stiffness * (s1 - 1.0)
+
+    lam_n1 = mu * (s1 * s1 - 1.0) + 0.5 * lam * ssum
+    lam_n2 = mu * (s2 * s2 - 1.0) + 0.5 * lam * ssum
+    if strain_limit_stiffness > 0.0:
+        if s1 > 1.0:
+            d1 = s1 - 1.0
+            lam_n1 = lam_n1 + 3.0 * strain_limit_stiffness * d1 * d1 / s1
+        if s2 > 1.0:
+            d2 = s2 - 1.0
+            lam_n2 = lam_n2 + 3.0 * strain_limit_stiffness * d2 * d2 / s2
+
+    hessian = qd.Matrix.zero(gs.qd_float, 6, 6)
+    Q_s1 = U @ qd.Matrix([[C[0, 0], 0.0], [0.0, C[1, 0]]], dt=gs.qd_float) @ V_T
+    Q_s2 = U @ qd.Matrix([[C[0, 1], 0.0], [0.0, C[1, 1]]], dt=gs.qd_float) @ V_T
+    Q_rot = U @ qd.Matrix([[0.0, INV_SQRT2], [-INV_SQRT2, 0.0]], dt=gs.qd_float) @ V_T
+    Q_flip = U @ qd.Matrix([[0.0, INV_SQRT2], [INV_SQRT2, 0.0]], dt=gs.qd_float) @ V_T
+    Q_n1 = qd.Matrix.cols([u3 * V[0, 0], u3 * V[1, 0]])
+    Q_n2 = qd.Matrix.cols([u3 * V[0, 1], u3 * V[1, 1]])
+
+    hessian = _func_add_membrane_mode(hessian, ev_scale1, Q_s1)
+    hessian = _func_add_membrane_mode(hessian, ev_scale2, Q_s2)
+    hessian = _func_add_membrane_mode(hessian, lam_rot, Q_rot)
+    hessian = _func_add_membrane_mode(hessian, lam_flip, Q_flip)
+    hessian = _func_add_membrane_mode(hessian, lam_n1, Q_n1)
+    hessian = _func_add_membrane_mode(hessian, lam_n2, Q_n2)
+    return gradient, hessian
+
+
+@qd.func
 def func_triangle_gradient_hessian(
     rest_inv: qd.types.matrix(2, 2), gradient_F: qd.types.matrix(3, 2), hessian_F: qd.types.matrix(6, 6)
 ):
     """
     Map the gradient and the Hessian of a function of the deformation gradient of a triangle to its vertices.
 
-    'gradient_F' and 'hessian_F' are those of func_baraff_witkin_gradient_hessian. Returns the 9-vector gradient and
-    the 9x9 Hessian in the vertices (x1, x2, x3).
+    'gradient_F' and 'hessian_F' are the 3x2 gradient and 6x6 Hessian in ``vec(F) = [f_u; f_v]`` returned by a membrane
+    constitutive helper. Returns the 9-vector gradient and the 9x9 Hessian in the vertices (x1, x2, x3).
     """
     # Row k holds the derivative of each column of F with respect to vertex k, a multiple of the identity, and the
     # Jacobian of vec(F) in the vertices is its Kronecker product with the identity

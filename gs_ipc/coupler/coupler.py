@@ -58,7 +58,14 @@ from .fem_system import (
     build_fem_shell_rest,
     build_fem_tet_rest,
 )
-from .fem_terms import BaraffWitkinMembrane, DihedralBending, FEMInertia, QuadraticBending, StableNeoHookean3D
+from .fem_terms import (
+    BaraffWitkinMembrane,
+    DihedralBending,
+    FEMInertia,
+    QuadraticBending,
+    StableNeoHookean3D,
+    StVKMembrane,
+)
 from .rigid_contact_proxy_system import RigidContactProxySystem, build_contact_proxies
 from .rigid_solver_adapter import RigidSolverAdapter, validate_rigid_options
 
@@ -259,7 +266,9 @@ class IPCCoupler(Coupler[IPCCouplerOptions]):
 
         self._fem_system: FEMSystem | None = None
         self._fem_inertia: FEMInertia | None = None
-        self._fem_terms: list[BaraffWitkinMembrane | QuadraticBending | DihedralBending | StableNeoHookean3D] = []
+        self._fem_terms: list[
+            BaraffWitkinMembrane | StVKMembrane | QuadraticBending | DihedralBending | StableNeoHookean3D
+        ] = []
         self._rigid_solver_adapter: RigidSolverAdapter | None = None
         self._rigid_contact_proxy_system: RigidContactProxySystem | None = None
         self._contact_system: ContactSystem | None = None
@@ -398,6 +407,7 @@ class IPCCoupler(Coupler[IPCCouplerOptions]):
             pos = tensor_to_array(entity.init_positions, dtype=gs.np_float)
             if isinstance(material, gs.materials.FEM.Cloth):
                 if isinstance(material, IPCCloth):
+                    model = material.model
                     shear_modulus = material.E / 2.0 if material.shear_modulus is None else material.shear_modulus
                     bending = material.bending
                     bending_E = material.E if material.bending_E is None else material.bending_E
@@ -406,6 +416,11 @@ class IPCCoupler(Coupler[IPCCouplerOptions]):
                         material.thickness if material.contact_thickness is None else material.contact_thickness
                     )
                 else:
+                    if not (-1.0 < material.nu < 0.5):
+                        gs.raise_exception(
+                            f"IPCCoupler requires FEM.Cloth Poisson's ratio 'nu' in (-1, 0.5), got {material.nu}."
+                        )
+                    model = "stvk"
                     shear_modulus = material.E / 2.0
                     bending = "quadratic"
                     bending_E = material.E
@@ -418,7 +433,9 @@ class IPCCoupler(Coupler[IPCCouplerOptions]):
                         v_start=entity.v_start,
                         thickness=material.thickness,
                         rho=material.rho,
+                        model=model,
                         E=material.E,
+                        nu=material.nu,
                         shear_modulus=shear_modulus,
                         bending=bending,
                         bending_E=bending_E,
@@ -569,7 +586,8 @@ class IPCCoupler(Coupler[IPCCouplerOptions]):
         self._fem_inertia.build(self._newton_stages)
         if shell_rest is not None:
             for term_cls, n_elements in (
-                (BaraffWitkinMembrane, len(shell_rest.triangles_verts_idx)),
+                (BaraffWitkinMembrane, len(shell_rest.bw_triangles_verts_idx)),
+                (StVKMembrane, len(shell_rest.stvk_triangles_verts_idx)),
                 (QuadraticBending, len(shell_rest.quadratic_hinges_verts_idx)),
                 (DihedralBending, len(shell_rest.dihedral_hinges_verts_idx)),
             ):
