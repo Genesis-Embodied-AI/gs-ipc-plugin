@@ -809,18 +809,15 @@ class ContactTopoState:
                 raise ValueError(f"Slot (region={r}, env={e}) is out of mutable region range.")
             if self._adh and (vt.n_new_verts > MAX_ADHESION_LOCAL_VERTS or vt.n_new_tris > MAX_ADHESION_LOCAL_TRIS):
                 raise ValueError(f"Slot ({r}, {e}) counts exceed adhesion key bit budget.")
+        valid_ds: dict[tuple[int, int], cow_t.DerivedShellRegion] = {}
         if derived_shells is not None:
             for (r, e), vt in transforms.items():
                 ds = derived_shells.get((r, e))
-                if ds is not None and not (
-                    isinstance(ds, cow_t.DerivedShellRegion)
-                    and ds.vertices_mass.shape[0] == vt.n_new_verts
-                    and ds.triangles_verts_idx.shape == vt.new_tris.shape
-                    and ds.triangles_verts_idx.device == vt.new_tris.device
-                    and ds.triangles_verts_idx.dtype == vt.new_tris.dtype
-                    and bool(torch.equal(ds.triangles_verts_idx, vt.new_tris))
-                ):
-                    raise ValueError(f"derived_shells[{(r, e)}] does not match ValidatedTransform.")
+                if ds is not None:
+                    t = self._region_templates[r]
+                    valid_ds[(r, e)] = cow_t.validate_derived_shell_region(
+                        ds, vt, thickness=t.shell_thickness, rho=t.rho, check_bending=False
+                    )
         touched = sorted({int(e) for _, e in transforms} | {int(e) for e in force_mutated_envs})
         mut_l = self.env_is_mutated.tolist()
         newly_mut = [e for e in touched if not mut_l[e]]
@@ -839,7 +836,7 @@ class ContactTopoState:
                             self._stage_state(r, env, pos, pl, kap, fx)
                             staged_slots[(r, env)] = (pos,)
                         continue
-                    d = None if derived_shells is None else derived_shells.get((r, env))
+                    d = valid_ds.get((r, env))
                     if d is None:
                         t = self._region_templates[r]
                         kw = dict(thickness=t.shell_thickness, rho=t.rho, bending=t.bending, bending_E=t.bending_E)
