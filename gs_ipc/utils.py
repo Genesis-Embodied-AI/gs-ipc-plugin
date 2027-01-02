@@ -1,5 +1,23 @@
 """Shared utilities for the IPC plugin."""
 
+from typing import Generic, TypeVar
+
+T = TypeVar("T")
+
+
+class DynamicSlot(Generic[T]):
+    """Mutable host-side holder for dynamically grown Data structs owned by a `@qd.data_oriented` system.
+
+    Kept as a plain Python object (neither a dataclass nor `@qd.data_oriented`) so Quadrants's container-alias walker
+    ignores it on the owner and growing a buffer passed through a runtime-typed bundle never changes kernel
+    specialization keys.
+    """
+
+    __slots__ = ("value",)
+
+    def __init__(self, value: T) -> None:
+        self.value: T = value
+
 
 # FIXME: quadrants#1040 - a tuple argument hides the ndarrays of its items, so store each item in a named
 # attribute until tuple ndarray collection works. Attribute names include the class name so fastcache

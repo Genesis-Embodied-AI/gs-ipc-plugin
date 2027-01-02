@@ -29,6 +29,12 @@ from gs_ipc.materials import (
     func_stable_neohookean_pk1,
     func_tet_deformation_gradient,
 )
+from gs_ipc.numerics.newton import (
+    kernel_commit_newton_solve,
+    kernel_compute_newton_direction,
+    kernel_init_newton_solve,
+    kernel_line_search,
+)
 
 from .utils.assertions import assert_allclose
 
@@ -292,8 +298,43 @@ def test_static_rigid_proxy_cloth_drape(show_viewer, cloth_grid_mesh):
     )
     scene.build(n_envs=2)
 
-    for _ in range(N_STEPS):
+    contact_system = scene.sim.coupler._contact_system
+    newton_kernels = (
+        kernel_init_newton_solve._primal,
+        kernel_compute_newton_direction._primal,
+        kernel_line_search._primal,
+        kernel_commit_newton_solve._primal,
+    )
+    scene.step()
+    blocks_capacity_0 = contact_system.blocks.matrix.triplets_row_idx.shape[0]
+    kernels_n_materialized = {kernel: len(kernel._materialized_kernels) for kernel in newton_kernels}
+    n_cached_steps = 0
+    for _ in range(N_STEPS - 1):
+        prev_capacities = (
+            contact_system.pairs.pt_idx.shape[0],
+            contact_system.blocks.matrix.triplets_row_idx.shape[0],
+            contact_system.broad_phase.hits.hits_idx.shape[0],
+            contact_system.broad_phase.sub_pairs.pt_idx.shape[0],
+        )
+        prev_dynamic = contact_system.dynamic
+        prev_broad_phase_dynamic = contact_system.broad_phase.dynamic
         scene.step()
+        cur_capacities = (
+            contact_system.pairs.pt_idx.shape[0],
+            contact_system.blocks.matrix.triplets_row_idx.shape[0],
+            contact_system.broad_phase.hits.hits_idx.shape[0],
+            contact_system.broad_phase.sub_pairs.pt_idx.shape[0],
+        )
+        if cur_capacities == prev_capacities:
+            assert contact_system.dynamic is prev_dynamic
+            assert contact_system.broad_phase.dynamic is prev_broad_phase_dynamic
+            n_cached_steps += 1
+
+    # Growing dynamic contact buffers on first impact must neither churn cached bundles nor recompile Newton kernels
+    assert contact_system.blocks.matrix.triplets_row_idx.shape[0] > blocks_capacity_0
+    assert n_cached_steps > 0
+    for kernel in newton_kernels:
+        assert len(kernel._materialized_kernels) == kernels_n_materialized[kernel]
 
     pos = cloth.get_verts_pos()
     assert torch.isfinite(pos).all()

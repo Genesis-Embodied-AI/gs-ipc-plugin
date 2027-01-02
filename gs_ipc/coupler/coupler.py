@@ -690,7 +690,9 @@ class IPCCoupler(Coupler[IPCCouplerOptions]):
             kernel_check_intersections(cs.dynamic, intersections, cs, query_tree_config, query_groups_tree_config)
             n_groups_hits, n_hits = (int(qd_to_numpy(hits.n_hits)) for hits in (bp.groups_hits, bp.hits))
             n_truncated = sum(int(qd_to_numpy(hits.n_truncated)) for hits in (bp.groups_hits, bp.hits))
-            is_complete = not bp.grow(n_groups_hits, n_hits, n_sub_pt=0, n_sub_ee=0, n_truncated=n_truncated)
+            is_complete = not cs.grow_broad_phase(
+                n_groups_hits, n_hits, n_sub_pt=0, n_sub_ee=0, n_truncated=n_truncated
+            )
             n_intersections = int(qd_to_numpy(intersections.n_hits))
             capacity = intersections.hits_idx.shape[0]
             if n_intersections > capacity:
@@ -843,7 +845,7 @@ class IPCCoupler(Coupler[IPCCouplerOptions]):
             self._newton_state, self._contact_system.dynamic, stages.dofs, stages.state_evolutions, errno
         )
         if self._contact_model.has_adhesion:
-            while self._contact_model.grow():
+            while self._contact_system.grow_adhesion():
                 kernel_evolve_contact(
                     self._contact_system.dynamic, self._newton_state.envs, self._contact_system, errno
                 )

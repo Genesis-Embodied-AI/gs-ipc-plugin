@@ -2,7 +2,7 @@
 
 import math
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, NamedTuple
 
 import numpy as np
@@ -11,6 +11,20 @@ import quadrants as qd
 
 import genesis as gs
 import genesis.utils.geom as gu
+from genesis.engine.solvers.rigid.data import DynInfo, DynState
+from genesis.utils.data import (
+    ENVS,
+    Config,
+    ConfigItem,
+    Data,
+    DataItem,
+    DataKind,
+    Size,
+    field,
+    iter_data,
+    iter_state_arrays,
+)
+from genesis.utils.misc import qd_destroy_data, qd_isfinite, qd_to_numpy
 from gs_ipc.ipc.adhesion import func_vertex_normal
 from gs_ipc.ipc.barrier import func_barrier_normal_force
 from gs_ipc.ipc.broad_phase import (
@@ -47,22 +61,8 @@ from gs_ipc.numerics.bcoo import (
 )
 from gs_ipc.numerics.newton import NEWTON_ERROR_CODE, NEWTON_STATUS, NewtonEnvsState, NewtonStages
 from gs_ipc.numerics.newton_rows import NewtonRowsState
-from genesis.engine.solvers.rigid.data import DynInfo, DynState
 from gs_ipc.options import IPCCouplerOptions
-from genesis.utils.data import (
-    ENVS,
-    Config,
-    ConfigItem,
-    Data,
-    DataItem,
-    DataKind,
-    Size,
-    field,
-    iter_data,
-    iter_state_arrays,
-)
-from gs_ipc.utils import HandlerGroup
-from genesis.utils.misc import qd_destroy_data, qd_isfinite, qd_to_numpy
+from gs_ipc.utils import DynamicSlot, HandlerGroup
 
 if TYPE_CHECKING:
     from .contact_model import IPCContactModel
@@ -856,9 +856,7 @@ class ContactSystem:
         self.gradient_routes = GradientRoutes()
         self.block_routes = BlockRoutes()
         self.partitions_info: PartitionsInfo | None = None
-        self.pairs: ContactPairs | None = None
-        self.lagged_pairs: LaggedPairs | None = None
-        self.blocks: ContactBlocks | None = None
+        self._dynamic_slot: DynamicSlot[ContactDynamic | None] = DynamicSlot(None)
         # FIXME: quadrants#1074 - keep retired Data structs alive with freed arrays until destroy()
         self._retired: list[Data] = []
 
@@ -990,9 +988,24 @@ class ContactSystem:
         assert route.route_config.partition_a_idx <= route.route_config.partition_b_idx
         self.block_routes.add(route)
 
-    def _alloc_pairs(self, capacity: int) -> None:
+    def _new_pairs(self, capacity: int) -> ContactPairs:
         n_partitions = len(self._partitions_n_vertices)
-        self.pairs = ContactPairs(sizes={PT_PAIRS: capacity, EE_PAIRS: capacity, PARTITIONS: n_partitions})
+        return ContactPairs(sizes={PT_PAIRS: capacity, EE_PAIRS: capacity, PARTITIONS: n_partitions})
+
+    def _new_lagged_pairs(self, capacity: int) -> LaggedPairs:
+        n_partitions = len(self._partitions_n_vertices)
+        return LaggedPairs(
+            sizes={PT_PAIRS: capacity, EE_PAIRS: capacity, PARTITIONS: n_partitions},
+            unused={ADHESION_LABEL: not self._model.has_adhesion},
+        )
+
+    def _new_blocks(self, capacity: int) -> ContactBlocks:
+        return ContactBlocks(
+            sizes={
+                PARTITIONS: len(self._partitions_n_vertices),
+                ContactBlocks.matrix: bcoo_matrix_sizes(capacity, block_shape=(3, 3)),
+            }
+        )
 
     def build(self, stages: NewtonStages) -> None:
         """Register contact term adaptation, assembly, energy, and step filtering into the Newton stages."""
@@ -1016,10 +1029,14 @@ class ContactSystem:
         self.partitions_info.vertex_start.from_numpy((partitions_end - self._partitions_n_vertices).astype(gs.np_int))
         self.partitions_info.vertex_end.from_numpy(partitions_end.astype(gs.np_int))
         self.partitions_info.is_screw_path.from_numpy(np.array(self._partitions_is_screw_path, dtype=bool))
-        self._alloc_pairs(self._init_pair_capacity)
-        self.ensure_lagged_capacity()
         # The pair blocks grow with the pairs found (see 'grow_blocks'), the halfplane blocks being known upfront
-        self._alloc_blocks(max(self._n_halfplane_vertices * self._n_envs, 1))
+        self._dynamic_slot.value = ContactDynamic(
+            broad_phase=self.broad_phase.dynamic,
+            pairs=self._new_pairs(self._init_pair_capacity),
+            lagged_pairs=self._new_lagged_pairs(self._init_pair_capacity),
+            blocks=self._new_blocks(max(self._n_halfplane_vertices * self._n_envs, 1)),
+            adhesion_slots=self._model.adhesion_slots_dynamic,
+        )
         stages.terms.add(self)
         stages.sorted_assembles.add(self)
         stages.energies.add(self)
@@ -1028,16 +1045,29 @@ class ContactSystem:
             stages.state_evolutions.add(self)
 
     @property
+    def pairs(self) -> ContactPairs | None:
+        """Current dynamically grown live candidate pair buffers."""
+        bundle = self._dynamic_slot.value
+        return None if bundle is None else bundle.pairs
+
+    @property
+    def lagged_pairs(self) -> LaggedPairs | None:
+        """Current dynamically grown lagged friction and adhesion pair buffers."""
+        bundle = self._dynamic_slot.value
+        return None if bundle is None else bundle.lagged_pairs
+
+    @property
+    def blocks(self) -> ContactBlocks | None:
+        """Current dynamically grown vertex-space Hessian block buffers."""
+        bundle = self._dynamic_slot.value
+        return None if bundle is None else bundle.blocks
+
+    @property
     def dynamic(self) -> ContactDynamic:
         """Current dynamically grown contact buffers for kernel launch."""
-        assert self.pairs is not None and self.lagged_pairs is not None and self.blocks is not None
-        return ContactDynamic(
-            broad_phase=self.broad_phase.dynamic,
-            pairs=self.pairs,
-            lagged_pairs=self.lagged_pairs,
-            blocks=self.blocks,
-            adhesion_slots=self._model.adhesion_slots_dynamic,
-        )
+        bundle = self._dynamic_slot.value
+        assert bundle is not None
+        return bundle
 
     def iter_fixed_data(self) -> Iterator[DataItem | ConfigItem]:
         """Yield fixed-size Data structs owned by the system (freed by Simulator.destroy)."""
@@ -1061,51 +1091,65 @@ class ContactSystem:
         """Return the grown capacity for a dynamic pair or hit buffer."""
         return max(math.ceil(count * PAIR_GROW_FACTOR), capacity)
 
+    def grow_broad_phase(self, n_groups_hits: int, n_hits: int, n_sub_pt: int, n_sub_ee: int, n_truncated: int) -> bool:
+        """Grow broad-phase hit and sub-pair buffers on overflow, refreshing the cached dynamic bundle if replaced."""
+        bundle = self._dynamic_slot.value
+        assert bundle is not None
+        did_grow = self.broad_phase.grow(n_groups_hits, n_hits, n_sub_pt, n_sub_ee, n_truncated)
+        if self.broad_phase.dynamic is not bundle.broad_phase:
+            self._dynamic_slot.value = replace(bundle, broad_phase=self.broad_phase.dynamic)
+        return did_grow
+
     def grow_search(self) -> None:
         """Grow broad-phase and live pair lists after a SEARCH_OVERFLOW or TRUNCATED status."""
         n_groups_hits, n_hits, n_sub_pt, n_sub_ee, n_pt, n_ee, n_truncated = (
             int(count) for count in qd_to_numpy(self.broad_phase.sub_pairs.summary)
         )
         self.broad_phase.grow(n_groups_hits, n_hits, n_sub_pt, n_sub_ee, n_truncated)
-        capacity = self.pairs.pt_idx.shape[0]
+        bundle = self._dynamic_slot.value
+        assert bundle is not None
+        pairs = bundle.pairs
+        capacity = pairs.pt_idx.shape[0]
         if max(n_pt, n_ee) > capacity:
-            self.retire(self.pairs)
-            self._alloc_pairs(self.grown_capacity(max(n_pt, n_ee), capacity))
+            self.retire(pairs)
+            pairs = self._new_pairs(self.grown_capacity(max(n_pt, n_ee), capacity))
+        if self.broad_phase.dynamic is not bundle.broad_phase or pairs is not bundle.pairs:
+            self._dynamic_slot.value = replace(bundle, broad_phase=self.broad_phase.dynamic, pairs=pairs)
 
     def ensure_lagged_capacity(self) -> None:
         """Ensure `lagged_pairs` can hold all candidate pairs from the start-of-substep unswept search."""
-        capacity = self.pairs.pt_idx.shape[0]
-        if self.lagged_pairs is None or self.lagged_pairs.pt_idx.shape[0] < capacity:
-            if self.lagged_pairs is not None:
-                self.retire(self.lagged_pairs)
-            n_partitions = len(self._partitions_n_vertices)
-            self.lagged_pairs = LaggedPairs(
-                sizes={PT_PAIRS: capacity, EE_PAIRS: capacity, PARTITIONS: n_partitions},
-                unused={ADHESION_LABEL: not self._model.has_adhesion},
-            )
-
-    def _alloc_blocks(self, capacity: int) -> None:
-        if self.blocks is not None:
-            self.retire(self.blocks)
-        self.blocks = ContactBlocks(
-            sizes={
-                PARTITIONS: len(self._partitions_n_vertices),
-                ContactBlocks.matrix: bcoo_matrix_sizes(capacity, block_shape=(3, 3)),
-            }
-        )
+        bundle = self._dynamic_slot.value
+        assert bundle is not None
+        capacity = bundle.pairs.pt_idx.shape[0]
+        if bundle.lagged_pairs.pt_idx.shape[0] < capacity:
+            self.retire(bundle.lagged_pairs)
+            self._dynamic_slot.value = replace(bundle, lagged_pairs=self._new_lagged_pairs(capacity))
 
     def grow_blocks(self) -> None:
         """Grow the vertex-space blocks to the demand the last capacity check counted, if they fall short of it."""
-        n_needed = int(qd_to_numpy(self.blocks.n_needed))
-        capacity = self.blocks.matrix.triplets_row_idx.shape[0]
+        bundle = self._dynamic_slot.value
+        assert bundle is not None
+        n_needed = int(qd_to_numpy(bundle.blocks.n_needed))
+        capacity = bundle.blocks.matrix.triplets_row_idx.shape[0]
         if n_needed > capacity:
-            self._alloc_blocks(self.grown_capacity(n_needed, capacity))
+            self.retire(bundle.blocks)
+            self._dynamic_slot.value = replace(bundle, blocks=self._new_blocks(self.grown_capacity(n_needed, capacity)))
+
+    def grow_adhesion(self) -> bool:
+        """Grow the adhesion table if it overflowed, refreshing the cached dynamic bundle when replaced."""
+        did_grow = self._model.grow()
+        if did_grow:
+            bundle = self._dynamic_slot.value
+            assert bundle is not None
+            self._dynamic_slot.value = replace(bundle, adhesion_slots=self._model.adhesion_slots_dynamic)
+        return did_grow
 
     def destroy(self) -> None:
         """Free dynamically grown buffers and clear retired struct references."""
         self.broad_phase.destroy_dynamic()
-        for struct in (self.pairs, self.lagged_pairs, self.blocks):
-            if struct is not None:
+        bundle = self._dynamic_slot.value
+        if bundle is not None:
+            for struct in (bundle.pairs, bundle.lagged_pairs, bundle.blocks):
                 self.retire(struct)
         self._retired.clear()
         self._model.destroy()
