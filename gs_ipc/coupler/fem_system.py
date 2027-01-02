@@ -324,6 +324,44 @@ class FEMNodesState(Data, kind=DataKind.SCRATCH, shape=(FEM_NODES, ENVS)):
 
 
 @qd.func
+def func_predict_fem_vertex_constraint(
+    dt: float,
+    mass: float,
+    x_cur: qd.types.vector(3),
+    is_con: bool,
+    is_soft: bool,
+    stiff: float,
+    tgt_in: qd.types.vector(3),
+    link_idx: int,
+    link_lpos: qd.types.vector(3),
+    i_b: int,
+    links_state: qd.template(),
+    has_links: qd.template(),
+    strength_ratio: float,
+    pin_dist_tol: float,
+):
+    """Evaluate per-vertex constraint target, pin state, and effective constraint mass for one FEM node."""
+    is_kinematic = False
+    is_fixed = False
+    target_pos = x_cur
+    constraint_mass = gs.qd_float(0.0)
+    if is_con:
+        target_pos = tgt_in
+        if qd.static(has_links):
+            if link_idx >= 0:
+                target_pos = links_state.pos[link_idx, i_b] + gu.qd_transform_by_quat(
+                    link_lpos, links_state.quat[link_idx, i_b]
+                )
+        if is_soft:
+            constraint_mass = dt * dt * stiff
+        else:
+            is_kinematic = True
+            constraint_mass = strength_ratio * mass
+            is_fixed = (x_cur - target_pos).norm_sqr() < pin_dist_tol * pin_dist_tol
+    return target_pos, is_fixed, is_kinematic, constraint_mass, x_cur
+
+
+@qd.func
 def func_is_clean_fem_env(
     i_b: int, dynamic: qd.RuntimeTyped, fem_dynamic_mode: qd.template() = FEM_DYNAMIC_MODE.STATIC
 ) -> bool:
@@ -495,27 +533,38 @@ class FEMSystem:
             self.nodes_state.pos_tilde[i_v, i_b] = (
                 pos + dt * self._fem_state.vertices.vel[i_v, i_b] + dt * dt * self._fem_gravity[i_b]
             )
-            is_kinematic = False
-            is_fixed = False
-            target_pos = pos
-            constraint_mass = gs.qd_float(0.0)
             i_con = -1
             if self._vertex_constraints.n_constraints[i_b] > 0:
                 i_con = self._vertex_constraints.vertices_constraint_idx[i_v, i_b]
-            if i_con >= 0:
-                target_pos = func_constraint_target(i_con, i_b, self._links_state, self._vertex_constraints)
-                if self._vertex_constraints.is_soft_constraint[i_con, i_b]:
-                    constraint_mass = dt * dt * self._vertex_constraints.stiffness[i_con, i_b]
-                else:
-                    is_kinematic = True
-                    constraint_mass = self.nodes_info.constraint_strength_ratio[None] * self.nodes_info.mass[i_v]
-                    pin_dist = self.nodes_info.constraint_pin_dist[None]
-                    is_fixed = (pos - target_pos).norm_sqr() < pin_dist * pin_dist
+            is_con = i_con >= 0
+            is_soft = False
+            stiff = gs.qd_float(0.0)
+            tgt_in = pos
+            if is_con:
+                tgt_in = func_constraint_target(i_con, i_b, self._links_state, self._vertex_constraints)
+                is_soft = self._vertex_constraints.is_soft_constraint[i_con, i_b] != 0
+                stiff = self._vertex_constraints.stiffness[i_con, i_b]
+            target_pos, is_fixed, is_kinematic, constraint_mass, pos_next = func_predict_fem_vertex_constraint(
+                dt,
+                self.nodes_info.mass[i_v],
+                pos,
+                is_con,
+                is_soft,
+                stiff,
+                tgt_in,
+                -1,
+                qd.Vector.zero(gs.qd_float, 3),
+                i_b,
+                self._links_state,
+                False,
+                self.nodes_info.constraint_strength_ratio[None],
+                self.nodes_info.constraint_pin_dist[None],
+            )
             self.nodes_state.is_kinematic[i_v, i_b] = is_kinematic
             self.nodes_state.is_fixed[i_v, i_b] = is_fixed
             self.nodes_state.target_pos[i_v, i_b] = target_pos
             self.nodes_state.constraint_mass[i_v, i_b] = constraint_mass
-            self._fem_state.vertices.pos_next[i_v, i_b] = pos
+            self._fem_state.vertices.pos_next[i_v, i_b] = pos_next
 
     @qd.func(requires_top_level=True)
     def func_forward_vertices(self):

@@ -264,7 +264,12 @@ def test_zero_numpy_hygiene_and_no_shadow_files():
     )
     for rel in files:
         txt = (root / rel).read_text(encoding="utf-8")
-        assert txt.isascii() and "hasattr(" not in txt and "except Exception" not in txt
+        assert (
+            txt.isascii()
+            and "hasattr(" not in txt
+            and "except Exception" not in txt
+            and "except BaseException" not in txt
+        )
 
 
 def test_broad_phase_parity_and_refit():
@@ -401,6 +406,7 @@ def test_ccd_and_screw_path_parity():
         _write_live(topo.cols["displacement"], 0, 0, disp0)
         _write_live(topo.cols["displacement"], 1, 0, disp1)
         _write_live(topo.cols["screw_paths"], 0, 0, sp0)
+        _search_cow(topo, False)
         _search_cow(topo, True)
         hp_p, hp_n = _hp_nd(-0.05)
         mask, alpha_c = _dev_t([True], gs.tc_bool), _dev_t([1.0])
@@ -455,6 +461,11 @@ def test_staged_and_live_et_intersections():
         assert hit_p is not None and {hit_p[1], hit_p[3]} == {0, 1}
         topo.commit_staged()
         assert topo.find_intersections_mutated().shape[0] == 0
+        # m1: repeated queries after warmup reuse persistent _query_hits without growing _retired
+        n_ret = len(topo._retired)
+        for _ in range(10):
+            assert topo.find_intersections_mutated().shape[0] == 0
+        assert len(topo._retired) == n_ret
         _write_live(topo.cols["pos"], 1, 0, pierce_pos1)
         assert topo.find_intersections_mutated().shape[0] > 0
     finally:
@@ -548,7 +559,7 @@ def test_zero_alloc_commit_inference_mode_and_validation():
             self.allocs = []
 
         def __torch_dispatch__(self, func, types, args=(), kwargs=None):
-            name = func.__name__ if hasattr(func, "__name__") else str(func)
+            name = getattr(func, "__name__", str(func))
             if any(k in name for k in ("empty", "zeros", "ones", "full", "clone", "cat", "new_", "arange")):
                 self.allocs.append(name)
             return func(*args, **(kwargs or {}))
@@ -558,7 +569,11 @@ def test_zero_alloc_commit_inference_mode_and_validation():
     with torch.inference_mode():
         topo = ct.ContactTopoState(2, 0.01, (r0, r1), _dev_t([[0.1]]), _dev_t([[1e5]]))
         try:
-            topo.stage_commit({(1, 0): _split_quad_vt(rp1, tr1)})
+            vt = _split_quad_vt(rp1, tr1)
+            ds = cow_t.derive_shell_region(
+                vt.new_rest_pos, vt.new_tris, thickness=0.001, rho=1000.0, bending=None, bending_E=0.0
+            )
+            topo.stage_commit({(1, 0): vt}, derived_shells={(1, 0): ds})
             assert topo.find_staged_intersections([0]) is None
             guard = _AllocGuard()
             with guard:
@@ -567,11 +582,38 @@ def test_zero_alloc_commit_inference_mode_and_validation():
             assert bool(topo.env_is_mutated[0].item()) and not bool(topo.env_is_mutated[1].item())
             topo.reset_envs(torch.tensor([0], dtype=torch.int8, device=gs.device))
             assert not bool(topo.env_is_mutated[0].item())
-            with pytest.raises(TypeError):
-                topo.reset_envs(torch.tensor([0.0], dtype=torch.float32, device=gs.device))
+            for bad in (
+                np.array([0.9]),
+                [True],
+                [-0.2],
+                torch.tensor([0.0], dtype=torch.float32, device=gs.device),
+                torch.tensor([True], dtype=torch.bool, device=gs.device),
+                torch.tensor([0], dtype=torch.uint16, device=gs.device),
+            ):
+                with pytest.raises(TypeError):
+                    topo.reset_envs(bad)
+            if gs.device.type != "cpu":
+                with pytest.raises(TypeError):
+                    topo.reset_envs(torch.tensor([0], dtype=torch.int64, device="cpu"))
             with pytest.raises(ValueError):
                 topo.reset_envs([2])
             with pytest.raises(ValueError):
                 topo.stage_commit({(0, 0): _id_vt(rp0, tr1)})
+            for bad_k in (
+                True,
+                0.5,
+                np.array([0]),
+                torch.tensor([0], dtype=torch.complex64, device=gs.device),
+                torch.tensor([0], dtype=torch.uint16, device=gs.device),
+            ):
+                with pytest.raises(TypeError):
+                    ct.pack_cow_adhesion_key(bad_k, 0, 0, 0, 0)
+            if gs.device.type != "cpu":
+                with pytest.raises(TypeError):
+                    ct.pack_cow_adhesion_key(torch.tensor([0], dtype=torch.int64, device="cpu"), 0, 0, 0, 0)
+            with pytest.raises(ValueError):
+                ct.pack_cow_adhesion_key(-1, 0, 0, 0, 0)
+            with pytest.raises(ValueError):
+                ct.pack_cow_adhesion_key(ct.MAX_ADHESION_ENVS, 0, 0, 0, 0)
         finally:
             topo.destroy()

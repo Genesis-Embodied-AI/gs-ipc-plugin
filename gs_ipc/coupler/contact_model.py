@@ -254,6 +254,18 @@ def func_vertex_halfplane_terms(
     return is_active, gap, energy, gradient, hessian
 
 
+@qd.func
+def func_ee_mollifier_threshold(mollifier_ratio: float, rest_len_sq_a: float, rest_len_sq_b: float) -> float:
+    """Compute the edge-edge cross-norm mollifier threshold from rest edge lengths squared."""
+    return mollifier_ratio * rest_len_sq_a * rest_len_sq_b
+
+
+@qd.func
+def func_halfplane_scale(dt: float, area_weight: float, d_hat: float) -> float:
+    """Compute the substep scaling factor `dt^2 * area_weight * d_hat` for vertex-halfplane contact terms."""
+    return dt * dt * area_weight * d_hat
+
+
 @qd.data_oriented
 class IPCContactModel:
     """Log-barrier and lagged friction of point-triangle (PT), edge-edge (EE), and point-halfplane contact stencils."""
@@ -307,10 +319,10 @@ class IPCContactModel:
             x_lagged = func_stencil_positions(i_b, verts_idx, contact_state.vertices.pos_lagged)
         mollifier_threshold = gs.qd_float(0.0)
         if not is_friction and is_edge_edge:
-            mollifier_threshold = (
-                contact_info.mollifier_ratio[None]
-                * contact_info.edges.rest_length_sq[i_a_prim]
-                * contact_info.edges.rest_length_sq[i_b_prim]
+            mollifier_threshold = func_ee_mollifier_threshold(
+                contact_info.mollifier_ratio[None],
+                contact_info.edges.rest_length_sq[i_a_prim],
+                contact_info.edges.rest_length_sq[i_b_prim],
             )
         i_e_a = contact_info.vertices.element_idx[verts_idx[0]]
         i_e_b = contact_info.vertices.element_idx[qd.select(is_edge_edge, verts_idx[2], verts_idx[1])]
@@ -370,8 +382,7 @@ class IPCContactModel:
                 if is_active:
                     qd.atomic_min(contact_state.vertices_kappa.frame_min_gap[i_v, i_b], gap)
                     qd.atomic_min(contact_state.vertices_kappa.iter_min_gap[i_v, i_b], gap)
-        dt = contact_info.substep_dt[None]
-        scale = dt * dt * contact_info.vertices.area_weight[i_v] * d_hat
+        scale = func_halfplane_scale(contact_info.substep_dt[None], contact_info.vertices.area_weight[i_v], d_hat)
         return scale * energy, scale * gradient, scale * hessian
 
 
