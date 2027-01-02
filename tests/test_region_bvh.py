@@ -303,6 +303,35 @@ def test_stage_commit_zero_alloc_abort_standby_and_inference_mode():
         bvh.destroy()
 
 
+def test_oob_root_pairs_and_active_tree_count_validation():
+    bvh = RegionBVH()
+    try:
+        bvh.set_tree_spans(ti([1]))
+        bad_rps = (ti([[0, 0, 1234567]]), ti([[0, 1, 0]]), ti([[0, -1, 0]]), ti([[0, 0, 1]], torch.int64))
+        for inf in (False, True):
+            with torch.inference_mode(inf):
+                for bad_rp in bad_rps:
+                    with pytest.raises(ValueError):
+                        bvh.set_root_pairs(bad_rp)
+                    with pytest.raises(ValueError):
+                        bvh.stage_layout(ti([1]), bad_rp)
+
+        bvh.set_tree_spans(ti([1, 1]))
+        bvh.set_root_pairs(ti([[0, 0, 1]]))
+        bvh.set_tree_spans(ti([1]))
+        kernel_build_region_bvh(bvh.dynamic, bvh.config)
+        kernel_query_region_bvh(bvh.dynamic, bvh.config, True)
+        assert qd_to_torch(bvh.root_pairs.n_pairs, copy=False).item() == 0 and bvh.read_query_counts()[:2] == (0, 0)
+
+        act1 = ti([0])
+        for fn in (kernel_build_region_bvh, kernel_refit_region_bvh):
+            for bad_args in ((act1, 2), (act1, -1), (act1, True), (act1, 1.0), (None, 1)):
+                with pytest.raises(ValueError):
+                    fn(bvh.dynamic, bvh.config, *bad_args)
+    finally:
+        bvh.destroy()
+
+
 def test_dop_bvh_hygiene_and_no_shadow_file():
     src_path = Path(inspect.getsourcefile(dop_bvh_module))
     assert not (src_path.parent / "region_bvh.py").exists()
