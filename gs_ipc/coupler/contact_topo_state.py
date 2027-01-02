@@ -84,14 +84,32 @@ def _retire_into(retired: list[Data], *structs: Data) -> None:
         retired.append(s)
 
 
-def _validate_idx(values: Sequence[int] | torch.Tensor, limit: int, name: str) -> torch.Tensor:
-    if isinstance(values, torch.Tensor) and values.dtype not in _INT_DTYPES:
-        raise TypeError(f"{name} must have an integer dtype, got {values.dtype}.")
-    idx = _dev(values if isinstance(values, torch.Tensor) else [int(v) for v in values], torch.int64).reshape(-1)
-    uniq = torch.unique(idx) if idx.numel() > 0 else idx
-    if uniq.numel() > 0 and bool(((uniq < 0) | (uniq >= limit)).any().item()):
-        raise ValueError(f"{name} must lie in [0, {limit}), got {uniq.tolist()}.")
-    return uniq
+@_no_inf
+def _strict_int_tensor(val, name: str, *, limit: int | None = None, allow_nd: bool = False) -> torch.Tensor:
+    if isinstance(val, torch.Tensor):
+        if val.dtype not in _INT_DTYPES or val.device != gs.device or (not allow_nd and val.ndim != 1):
+            raise TypeError(f"{name} must be a {gs.device} integer tensor, got {val.dtype}/{val.device}/{val.ndim}D.")
+        t = cow_t._to_normal_tensor(val).to(dtype=torch.int64).contiguous()
+        if limit is not None and t.numel() > 0 and bool(((t < 0) | (t >= limit)).any().item()):
+            raise ValueError(f"{name} must lie in [0, {limit}), got out-of-range values.")
+        return t
+    if isinstance(val, int) and not isinstance(val, bool):
+        if limit is not None and not (0 <= val < limit):
+            raise ValueError(f"{name} must lie in [0, {limit}), got {val}.")
+        return torch.tensor(val if allow_nd else [val], dtype=torch.int64, device=gs.device)
+    if isinstance(val, Sequence) and not isinstance(val, (str, bytes)):
+        vals = list(val)
+        if any(not isinstance(v, int) or isinstance(v, bool) for v in vals):
+            raise TypeError(f"{name} sequence elements must be non-bool Python ints.")
+        if limit is not None and any(not (0 <= v < limit) for v in vals):
+            raise ValueError(f"{name} must lie in [0, {limit}), got {vals}.")
+        return torch.tensor(vals, dtype=torch.int64, device=gs.device)
+    raise TypeError(f"{name} must be a Python int, sequence of ints, or {gs.device} integer tensor.")
+
+
+def _validate_idx(values: int | Sequence[int] | torch.Tensor, limit: int, name: str) -> torch.Tensor:
+    idx = _strict_int_tensor(values, name, limit=limit)
+    return torch.unique(idx) if idx.numel() > 0 else idx
 
 
 def _expand_csr(dom, idx, *rest):
@@ -146,11 +164,9 @@ class CowAdhesionDynamic:
 
 @_no_inf
 def pack_cow_adhesion_key(env, r_p, local_v, r_t, local_t) -> torch.Tensor:
-    v = [_dev(x, torch.int64) for x in (env, r_p, local_v, r_t, local_t)]
-    lims = (MAX_ADHESION_ENVS, MAX_ADHESION_REGIONS, MAX_ADHESION_LOCAL_VERTS, MAX_ADHESION_REGIONS)
-    for t, lim in zip(v, (*lims, MAX_ADHESION_LOCAL_TRIS)):
-        if t.numel() > 0 and bool(((t < 0) | (t >= lim)).any().item()):
-            raise ValueError(f"Adhesion key component out of bit budget [0, {lim}).")
+    ls = (MAX_ADHESION_ENVS, MAX_ADHESION_REGIONS, MAX_ADHESION_LOCAL_VERTS, MAX_ADHESION_REGIONS)
+    v = [_strict_int_tensor(x, "key", limit=m, allow_nd=True) for x, m in zip((env, r_p, local_v, r_t), ls)]
+    v.append(_strict_int_tensor(local_t, "local_t", limit=MAX_ADHESION_LOCAL_TRIS, allow_nd=True))
     return (v[0] << KEY_ENV_SHIFT) | (v[1] << KEY_RP_SHIFT) | (v[2] << KEY_VP_SHIFT) | (v[3] << KEY_RT_SHIFT) | v[4]
 
 
@@ -464,11 +480,10 @@ def _cg(col: qd.RuntimeTyped, r: int, b: int, i: int, n: qd.template()):
 
 
 @qd.func
-def _func_kappa_max(b: int, regs, verts, dyn: qd.RuntimeTyped, n: qd.template()) -> float:
-    ks = _cg(dyn.kappa, regs[0], b, verts[0], n)[0]
-    for k in qd.static(range(1, 4)):
-        ks = qd.max(ks, _cg(dyn.kappa, regs[k], b, verts[k], n)[0])
-    return ks
+def _func_kappa_max(b: int, regs, verts, d: qd.RuntimeTyped, n: qd.template()) -> float:
+    k0, k1 = _cg(d.kappa, regs[0], b, verts[0], n)[0], _cg(d.kappa, regs[1], b, verts[1], n)[0]
+    k2, k3 = _cg(d.kappa, regs[2], b, verts[2], n)[0], _cg(d.kappa, regs[3], b, verts[3], n)[0]
+    return cs.func_max_kappa4(k0, k1, k2, k3)
 
 
 @qd.func
@@ -493,7 +508,8 @@ def _func_pair_params(p, d: qd.RuntimeTyped, inf: cs.ContactInfo, n: qd.template
         gb0, gb1 = _cg(d.vert_geom, rb, b, eb[0], n), _cg(d.vert_geom, rb, b, eb[1], n)
         dh_a, dh_b, th_a, th_b = ga0[1], gb0[1], qd.max(ga0[0], ga1[0]), qd.max(gb0[0], gb1[0])
         eag, ebg = _cg(d.edge_geom, ra, b, pa, n), _cg(d.edge_geom, rb, b, pb, n)
-        aa, ab, moll = eag[0], ebg[0], inf.mollifier_ratio[None] * eag[1] * ebg[1]
+        aa, ab = eag[0], ebg[0]
+        moll = cm.func_ee_mollifier_threshold(inf.mollifier_ratio[None], eag[1], ebg[1])
     else:
         tri = _cg(d.tri_idx, rb, b, pb, n)
         verts = qd.Vector([pa, tri[0], tri[1], tri[2]], dt=gs.qd_int)
@@ -501,11 +517,11 @@ def _func_pair_params(p, d: qd.RuntimeTyped, inf: cs.ContactInfo, n: qd.template
         g1, g2 = _cg(d.vert_geom, rb, b, tri[1], n), _cg(d.vert_geom, rb, b, tri[2], n)
         dh_a, dh_b, th_a, th_b = gp[1], g0[1], gp[0], qd.max(qd.max(g0[0], g1[0]), g2[0])
         aa, ab = gp[2], _cg(d.tri_geom, rb, b, pb, n)[0]
-    dh, th = 0.5 * (dh_a + dh_b), th_a + th_b
     iea = _cg(d.vert_meta, ra, b, verts[0], n)[0]
     ieb = _cg(d.vert_meta, rb, b, qd.select(is_ee, verts[2], verts[1]), n)[0]
     res, mu = inf.element_pairs.resistance[iea, ieb], inf.element_pairs.friction_mu[iea, ieb]
-    return regs, verts, dh, th, qd.min(aa, ab) * dh / 4.0, res, mu, moll, iea, ieb
+    dh, th, aw, res, mu = cs.func_combine_pair_params(dh_a, dh_b, th_a, th_b, aa, ab, res, mu)
+    return regs, verts, dh, th, aw, res, mu, moll, iea, ieb
 
 
 @qd.func
@@ -649,6 +665,7 @@ class ContactTopoState:
         self.mutated_tris_schedule = cow_s.RangeWorkSchedule(nr, n_envs)
         self.pairs, self.lagged_pairs = self._alloc(CowContactPairs, pcap), self._alloc(CowLaggedPairs, pcap)
         self.proxy_blocks, self._check_bvh, self._staged_meta = self._alloc(CowProxyBlocks, bcap), None, None
+        self._query_hits: dbvh.RegionBVHHits | None = None
 
     def _alloc(self, cls, cap: int):
         obj = cls(sizes={COW_PROXY_BLOCKS: cap} if cls is CowProxyBlocks else {COW_PT_PAIRS: cap, COW_EE_PAIRS: cap})
@@ -784,6 +801,7 @@ class ContactTopoState:
         *,
         clean_adhesion_info=None,
         force_mutated_envs=(),
+        derived_shells: Mapping[tuple[int, int], cow_t.DerivedShellRegion] | None = None,
     ) -> None:
         assert self._staged_meta is None, "A topology commit is already staged."
         for (r, e), vt in transforms.items():
@@ -809,9 +827,11 @@ class ContactTopoState:
                             self._stage_state(r, env, pos, pl, kap, fx)
                             staged_slots[(r, env)] = (pos,)
                         continue
-                    t = self._region_templates[r]
-                    kw = dict(thickness=t.shell_thickness, rho=t.rho, bending=t.bending, bending_E=t.bending_E)
-                    d = cow_t.derive_shell_region(vt.new_rest_pos, vt.new_tris, **kw)
+                    d = None if derived_shells is None else derived_shells.get((r, env))
+                    if d is None:
+                        t = self._region_templates[r]
+                        kw = dict(thickness=t.shell_thickness, rho=t.rho, bending=t.bending, bending_E=t.bending_E)
+                        d = cow_t.derive_shell_region(vt.new_rest_pos, vt.new_tris, **kw)
                     if was_mut:
                         old = tuple(self.cols[k].read_slice_torch(r, env) for k in sks)
                     else:
@@ -889,8 +909,10 @@ class ContactTopoState:
         self._check_bvh = None
         for arr in (self.dummy_halfplanes_pos, self.dummy_halfplanes_normal):
             qd_destroy_data(arr)
+        qh = (self._query_hits,) if self._query_hits is not None else ()
+        self._query_hits = None
         da = self._dummy_adh or ()
-        _retire_into(self._retired, self._bvh_active, self.pairs, self.lagged_pairs, self.proxy_blocks, *da)
+        _retire_into(self._retired, self._bvh_active, self.pairs, self.lagged_pairs, self.proxy_blocks, *da, *qh)
         self._retired.clear()
         if self.adhesion_state is not None and self._owns_adhesion:
             self.adhesion_state.destroy()
@@ -959,7 +981,7 @@ class ContactTopoState:
                 if act:
                     qd.atomic_min(kd[kb][1], gap)
                     qd.atomic_min(kd[kb][2], gap)
-        sc = inf.substep_dt[None] * inf.substep_dt[None] * vg[2] * dh
+        sc = cm.func_halfplane_scale(inf.substep_dt[None], vg[2], dh)
         return sc * en, sc * gr, sc * hs
 
     @qd.func
@@ -1082,16 +1104,19 @@ class ContactTopoState:
 
     @_no_inf
     def find_intersections_mutated(self) -> torch.Tensor:
-        hits = dbvh.RegionBVHHits(sizes={dbvh.REGION_HITS: max(self.pairs.pt_idx.shape[0], 16)})
+        if self._query_hits is None:
+            self._query_hits = dbvh.RegionBVHHits(sizes={dbvh.REGION_HITS: max(self.pairs.pt_idx.shape[0], 16)})
         while True:
-            kernel_cow_find_intersections(self.dynamic, hits, self)
-            grew, nx = self._bvh.grow_after_query(), int(qd_to_torch(hits.n_hits, copy=False).item())
-            if nx > hits.hits_idx.shape[0]:
-                self.retire(hits)
-                hits = dbvh.RegionBVHHits(sizes={dbvh.REGION_HITS: max(math.ceil(nx * cs.PAIR_GROW_FACTOR), 16)})
+            kernel_cow_find_intersections(self.dynamic, self._query_hits, self)
+            grew = self._bvh.grow_after_query()
+            nx = int(qd_to_torch(self._query_hits.n_hits, copy=False).item())
+            if nx > self._query_hits.hits_idx.shape[0]:
+                for _, arr in iter_state_arrays(self._query_hits):
+                    qd_destroy_data(arr)
+                cap = max(math.ceil(nx * cs.PAIR_GROW_FACTOR), 16)
+                self._query_hits = dbvh.RegionBVHHits(sizes={dbvh.REGION_HITS: cap})
             elif not grew:
-                res = qd_to_torch(hits.hits_idx, copy=False)[:nx].clone().contiguous()
-                return self.retire(hits) or res
+                return qd_to_torch(self._query_hits.hits_idx, copy=False)[:nx].clone().contiguous()
 
     @_no_inf
     def find_staged_intersections(
@@ -1381,8 +1406,17 @@ class ContactTopoState:
 
 
 @qd.kernel(graph=True)
-def kernel_cow_contact_search(d: qd.RuntimeTyped, st: qd.Tensor, t: qd.template(), is_swept: qd.template()):
-    t.func_search(d, st, is_swept)
+def _kernel_cow_contact_search_unswept(d: qd.RuntimeTyped, st: qd.Tensor, t: qd.template()):
+    t.func_search(d, st, False)
+
+
+@qd.kernel(graph=True)
+def _kernel_cow_contact_search_swept(d: qd.RuntimeTyped, st: qd.Tensor, t: qd.template()):
+    t.func_search(d, st, True)
+
+
+def kernel_cow_contact_search(d: qd.RuntimeTyped, st: qd.Tensor, t, is_swept: bool) -> None:
+    (_kernel_cow_contact_search_swept if is_swept else _kernel_cow_contact_search_unswept)(d, st, t)
 
 
 @qd.kernel(graph=True)

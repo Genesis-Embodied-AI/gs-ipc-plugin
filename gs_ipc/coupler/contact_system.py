@@ -336,6 +336,21 @@ class BlockRoutes(HandlerGroup):
 
 
 @qd.func
+def func_combine_pair_params(
+    dh_a: float, dh_b: float, th_a: float, th_b: float, area_a: float, area_b: float, res: float, mu: float
+):
+    """Combine side-A/B contact parameters into `(d_hat, thickness, area_weight, resistance, friction_mu)`."""
+    d_hat = 0.5 * (dh_a + dh_b)
+    return d_hat, th_a + th_b, qd.min(area_a, area_b) * d_hat * 0.25, res, mu
+
+
+@qd.func
+def func_max_kappa4(k0: float, k1: float, k2: float, k3: float) -> float:
+    """Return the maximum adaptive stiffness multiplier across the 4 vertices of a stencil."""
+    return qd.max(qd.max(k0, k1), qd.max(k2, k3))
+
+
+@qd.func
 def func_pair_parameters(i_prim_a: int, i_prim_b: int, contact_info: ContactInfo, is_edge_edge: bool):
     """Return the 4-vertex stencil and barrier/friction parameters of a PT or EE pair.
 
@@ -373,9 +388,6 @@ def func_pair_parameters(i_prim_a: int, i_prim_b: int, contact_info: ContactInfo
         )
         area_a = contact_info.vertices.area_weight[i_prim_a]
         area_b = contact_info.triangles.area_weight[i_prim_b]
-    d_hat = 0.5 * (d_hat_a + d_hat_b)
-    thickness = thickness_a + thickness_b
-    area_weight = qd.min(area_a, area_b) * d_hat / 4.0
     # The element pair of the stencil is that of the first vertex of each side
     i_v_a = verts_idx[0]
     i_v_b = qd.select(is_edge_edge, verts_idx[2], verts_idx[1])
@@ -383,6 +395,9 @@ def func_pair_parameters(i_prim_a: int, i_prim_b: int, contact_info: ContactInfo
     i_e_b = contact_info.vertices.element_idx[i_v_b]
     resistance = contact_info.element_pairs.resistance[i_e_a, i_e_b]
     friction_mu = contact_info.element_pairs.friction_mu[i_e_a, i_e_b]
+    d_hat, thickness, area_weight, resistance, friction_mu = func_combine_pair_params(
+        d_hat_a, d_hat_b, thickness_a, thickness_b, area_a, area_b, resistance, friction_mu
+    )
     return verts_idx, d_hat, thickness, area_weight, resistance, friction_mu
 
 
@@ -412,12 +427,12 @@ def func_split_stencil(x: qd.types.matrix(4, 3), is_edge_edge: qd.template()):
 @qd.func
 def func_kappa_scale(i_b: int, verts_idx: qd.types.vector(4, qd.i32), contact_state: ContactState) -> float:
     """Return the adaptive stiffness multiplier of a 4-vertex stencil."""
-    i_v1 = verts_idx[0]
-    scale = contact_state.vertices_kappa.scale[i_v1, i_b]
-    for k in qd.static(range(1, 4)):
-        i_v = verts_idx[k]
-        scale = qd.max(scale, contact_state.vertices_kappa.scale[i_v, i_b])
-    return scale
+    return func_max_kappa4(
+        contact_state.vertices_kappa.scale[verts_idx[0], i_b],
+        contact_state.vertices_kappa.scale[verts_idx[1], i_b],
+        contact_state.vertices_kappa.scale[verts_idx[2], i_b],
+        contact_state.vertices_kappa.scale[verts_idx[3], i_b],
+    )
 
 
 @qd.func
@@ -1458,7 +1473,7 @@ class ContactSystem:
                 self.contact_state.vertices_kappa.frame_min_gap[i_v, i_b] = self.contact_info.min_gap_unrecorded[None]
 
     @qd.func(requires_top_level=True)
-    def func_adapt_parameters(self, envs: NewtonEnvsState, dynamic: qd.template() = None):
+    def func_adapt_parameters(self, envs: NewtonEnvsState, dynamic: qd.RuntimeTyped):
         """Grow per-vertex adaptive kappa inside Newton iterations and mark `envs.is_energy_dirty` if grown."""
         has_cow = qd.static(self.contact_config.has_cow_topology)
         for i_v, i_b in qd.ndrange(*self.contact_state.vertices_kappa.scale.shape):
