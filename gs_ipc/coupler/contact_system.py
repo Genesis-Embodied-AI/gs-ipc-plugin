@@ -125,6 +125,7 @@ class ContactConfig(Config):
     has_screw_paths: bool
     has_adhesion: bool
     has_sticky_normals: bool
+    has_cow_topology: bool = False
 
 
 class VerticesInfo(Data, kind=DataKind.CONSTANT, shape=(CONTACT_VERTICES,)):
@@ -335,6 +336,21 @@ class BlockRoutes(HandlerGroup):
 
 
 @qd.func
+def func_combine_pair_params(
+    dh_a: float, dh_b: float, th_a: float, th_b: float, area_a: float, area_b: float, res: float, mu: float
+):
+    """Combine side-A/B contact parameters into `(d_hat, thickness, area_weight, resistance, friction_mu)`."""
+    d_hat = 0.5 * (dh_a + dh_b)
+    return d_hat, th_a + th_b, qd.min(area_a, area_b) * d_hat * 0.25, res, mu
+
+
+@qd.func
+def func_max_kappa4(k0: float, k1: float, k2: float, k3: float) -> float:
+    """Return the maximum adaptive stiffness multiplier across the 4 vertices of a stencil."""
+    return qd.max(qd.max(k0, k1), qd.max(k2, k3))
+
+
+@qd.func
 def func_pair_parameters(i_prim_a: int, i_prim_b: int, contact_info: ContactInfo, is_edge_edge: bool):
     """Return the 4-vertex stencil and barrier/friction parameters of a PT or EE pair.
 
@@ -372,9 +388,6 @@ def func_pair_parameters(i_prim_a: int, i_prim_b: int, contact_info: ContactInfo
         )
         area_a = contact_info.vertices.area_weight[i_prim_a]
         area_b = contact_info.triangles.area_weight[i_prim_b]
-    d_hat = 0.5 * (d_hat_a + d_hat_b)
-    thickness = thickness_a + thickness_b
-    area_weight = qd.min(area_a, area_b) * d_hat / 4.0
     # The element pair of the stencil is that of the first vertex of each side
     i_v_a = verts_idx[0]
     i_v_b = qd.select(is_edge_edge, verts_idx[2], verts_idx[1])
@@ -382,6 +395,9 @@ def func_pair_parameters(i_prim_a: int, i_prim_b: int, contact_info: ContactInfo
     i_e_b = contact_info.vertices.element_idx[i_v_b]
     resistance = contact_info.element_pairs.resistance[i_e_a, i_e_b]
     friction_mu = contact_info.element_pairs.friction_mu[i_e_a, i_e_b]
+    d_hat, thickness, area_weight, resistance, friction_mu = func_combine_pair_params(
+        d_hat_a, d_hat_b, thickness_a, thickness_b, area_a, area_b, resistance, friction_mu
+    )
     return verts_idx, d_hat, thickness, area_weight, resistance, friction_mu
 
 
@@ -411,12 +427,12 @@ def func_split_stencil(x: qd.types.matrix(4, 3), is_edge_edge: qd.template()):
 @qd.func
 def func_kappa_scale(i_b: int, verts_idx: qd.types.vector(4, qd.i32), contact_state: ContactState) -> float:
     """Return the adaptive stiffness multiplier of a 4-vertex stencil."""
-    i_v1 = verts_idx[0]
-    scale = contact_state.vertices_kappa.scale[i_v1, i_b]
-    for k in qd.static(range(1, 4)):
-        i_v = verts_idx[k]
-        scale = qd.max(scale, contact_state.vertices_kappa.scale[i_v, i_b])
-    return scale
+    return func_max_kappa4(
+        contact_state.vertices_kappa.scale[verts_idx[0], i_b],
+        contact_state.vertices_kappa.scale[verts_idx[1], i_b],
+        contact_state.vertices_kappa.scale[verts_idx[2], i_b],
+        contact_state.vertices_kappa.scale[verts_idx[3], i_b],
+    )
 
 
 @qd.func
@@ -429,7 +445,7 @@ def func_record_gap(i_b: int, verts_idx: qd.types.vector(4, qd.i32), gap: float,
 
 
 @qd.func
-def func_flagged_distance_sq(x: qd.types.matrix(4, 3), contact_info: ContactInfo, is_edge_edge: bool):
+def func_flagged_distance_sq(x: qd.types.matrix(4, 3), contact_info, is_edge_edge: bool):
     """Classify the closest features of a 4-vertex stencil and return `(flag, distance_sq, gradient)`."""
     flag = gs.qd_int(0)
     distance_sq = gs.qd_float(0.0)
@@ -556,17 +572,126 @@ def func_stencil_inflations(
     return inflations_a, inflations_b
 
 
+@qd.func
+def func_is_clean_contact_env(i_b: int, dynamic: qd.template(), has_cow_topology: qd.template() = False) -> bool:
+    """Return whether environment `i_b` executes the static clean contact path."""
+    is_clean = True
+    if qd.static(has_cow_topology):
+        is_clean = not dynamic.fem.env_is_mutated[i_b]
+    return is_clean
+
+
+@qd.func
+def func_is_lagged_pair_active(
+    x: qd.types.matrix(4, 3), d_hat: float, thickness: float, contact_info, is_edge_edge: bool
+):
+    """Classify a start-of-substep pair for initial penetration and lagged friction activation."""
+    flag, distance_sq, _ = func_flagged_distance_sq(x, contact_info, is_edge_edge)
+    is_penetrating = not (distance_sq > thickness * thickness)
+    is_friction = distance_sq > thickness * thickness and distance_sq < (d_hat + thickness) * (d_hat + thickness)
+    if is_edge_edge and qd.math.popcnt(flag) == 4:
+        edge_a, edge_b = x[1, :] - x[0, :], x[3, :] - x[2, :]
+        if edge_a.cross(edge_b).norm_sqr() < (
+            contact_info.friction_parallel_ratio[None] * edge_a.norm_sqr() * edge_b.norm_sqr()
+        ):
+            is_friction = False
+    return is_penetrating, is_friction, flag, distance_sq
+
+
+@qd.func
+def func_relax_vertex_kappa(scale: float, calm: int, gap: float, contact_info):
+    """Update per-vertex adaptive contact stiffness scale and calm counter at substep start."""
+    dt, gap_ratio = contact_info.substep_dt[None], contact_info.kappa_gap_ratio[None]
+    n_hold = qd.max(qd.cast(qd.ceil(contact_info.kappa_calm_time[None] / dt), gs.qd_int), 1)
+    if gap < gap_ratio:
+        calm = 0
+    elif not (gap <= contact_info.kappa_hysteresis[None] * gap_ratio):
+        if calm < n_hold:
+            calm = calm + 1
+        else:
+            scale = qd.max(scale * qd.exp(-dt / contact_info.kappa_relax_time[None]), 1.0)
+    return scale, calm
+
+
+@qd.func
+def func_adapt_vertex_kappa(scale: float, iter_min_gap: float, contact_info):
+    """Grow per-vertex adaptive stiffness scale inside Newton iterations, returning `(scale_next, did_grow)`."""
+    did_grow = False
+    if iter_min_gap < contact_info.kappa_gap_ratio[None]:
+        scale_grown = qd.min(scale * contact_info.kappa_grow[None], contact_info.kappa_max_scale[None])
+        if scale_grown > scale:
+            scale = scale_grown
+            did_grow = True
+    return scale, did_grow
+
+
+def default_contact_info_values(substep_dt: float, min_gap_unrecorded: float) -> dict[str, object]:
+    """Return shared default scalar constants for `ContactInfo` (used by both static and CoW paths)."""
+    return {
+        "substep_dt": substep_dt,
+        "friction_eps_v": 1e-2,
+        "ccd_eta": 0.2,
+        "ccd_max_iterations": 50000,
+        "hessian_clamp_ratio": 1e-6,
+        "mollifier_ratio": 1e-3,
+        "projection_rank_tolerance": 1e-12,
+        "projection_eigen_tolerance": 1e-15,
+        "projection_max_sweeps": 12,
+        "ee_parallel_tolerance": 1e-6,
+        "friction_parallel_ratio": 1e-3,
+        "intersection_tolerance": 1e-12,
+        "kappa_gap_ratio": 0.01,
+        "kappa_grow": 2.0,
+        "kappa_max_scale": 128.0,
+        "kappa_calm_time": 0.3,
+        "kappa_relax_time": 0.4,
+        "kappa_hysteresis": 2.0,
+        "min_gap_unrecorded": min_gap_unrecorded,
+        "normal_norm_ratio_min": 1e-6,
+    }
+
+
+@qd.func
+def func_stencil_ccd(
+    x, disp, th, is_sa, sc_a, is_sb, sc_b, contact_info, has_screw: qd.template(), is_ee: qd.template()
+) -> float:
+    """Compute conservative directional or screw-path CCD TOI for a single PT or EE stencil."""
+    pts_a, pts_b = func_split_stencil(x, is_ee)
+    da, db = func_split_stencil(disp, is_ee)
+    eta, max_it = contact_info.ccd_eta[None], contact_info.ccd_max_iterations[None]
+    toc, is_sc = gs.qd_float(1.0), False
+    if qd.static(has_screw):
+        is_sc = is_sa or is_sb
+        if is_sc:
+            _fl, dsq, _dg = func_flagged_distance_sq(x, contact_info, is_ee)
+            ra, pa, pda = sc_a[2, :], sc_a[0, :], sc_a[1, :]
+            rb, pb, pdb = sc_b[2, :], sc_b[0, :], sc_b[1, :]
+            toc, _is_b, _st = func_screw_ccd(
+                pts_a, da, ra, pa, pda, pts_b, db, rb, pb, pdb, 0.0, 1.0, qd.sqrt(dsq), eta, th, max_it, False
+            )
+    if not is_sc:
+        toc = func_directional_ccd(pts_a, pts_b, da, db, eta, th, max_it)
+    return toc
+
+
 @qd.func(requires_top_level=True)
 def _func_assemble_halfplanes(
     contact_blocks: ContactBlocks,
     contact_state: ContactState,
     contact_info: ContactInfo,
     model: qd.template(),
+    dynamic: qd.RuntimeTyped,
+    has_cow_topology: qd.template() = False,
 ):
     """Assemble fixed-halfplane barrier and friction gradients and diagonal Hessian blocks in vertex space."""
-    n_envs = contact_state.vertices.pos.shape[1]
+    n_envs_loop = contact_state.vertices.pos.shape[1]
+    if qd.static(has_cow_topology):
+        n_envs_loop = dynamic.fem.n_clean_envs[()]
     n_halfplane_vertices = contact_state.halfplanes.friction_force.shape[0]
-    for i_v, i_b in qd.ndrange(n_halfplane_vertices, n_envs):
+    for i_v, i_c in qd.ndrange(n_halfplane_vertices, n_envs_loop):
+        i_b = i_c
+        if qd.static(has_cow_topology):
+            i_b = dynamic.fem.clean_envs_idx[i_c]
         hessian = qd.Matrix.zero(gs.qd_float, 3, 3)
         if not contact_state.vertices.is_fixed[i_v, i_b]:
             _energy, gradient, hessian_contact = model.func_halfplanes_terms(
@@ -574,7 +699,7 @@ def _func_assemble_halfplanes(
             )
             hessian = hessian_contact
             qd.atomic_add(contact_state.vertices.gradient[i_v, i_b], gradient)
-        i_slot = i_b * n_halfplane_vertices + i_v
+        i_slot = i_c * n_halfplane_vertices + i_v
         func_write_block(i_slot, i_b, i_v, i_v, hessian, contact_blocks, contact_state, contact_info)
 
 
@@ -657,7 +782,12 @@ def _func_assemble_pairs(
 
 @qd.func(requires_top_level=True)
 def _func_contact_intersections(
-    hits: DOPBVHHits, intersections: DOPBVHHits, contact_state: ContactState, contact_info: ContactInfo
+    hits: DOPBVHHits,
+    intersections: DOPBVHHits,
+    contact_state: ContactState,
+    contact_info: ContactInfo,
+    dynamic: qd.RuntimeTyped,
+    has_cow_topology: qd.template() = False,
 ):
     """Collect `(env, edge, triangle)` triplets where a contact edge intersects a non-adjacent triangle."""
     for _ in range(1):
@@ -665,32 +795,30 @@ def _func_contact_intersections(
     for i_h in range(qd.min(hits.n_hits[()], hits.hits_idx.shape[0])):
         hit = hits.hits_idx[i_h]
         i_b, i_edge, i_t = hit[0], hit[1], hit[2]
-        edge = contact_info.edges.verts_idx[i_edge]
-        tri = contact_info.triangles.verts_idx[i_t]
-        is_kept = True
-        for i, j in qd.static(qd.ndrange(2, 3)):
-            if edge[i] == tri[j]:
+        if func_is_clean_contact_env(i_b, dynamic, has_cow_topology):
+            edge = contact_info.edges.verts_idx[i_edge]
+            tri = contact_info.triangles.verts_idx[i_t]
+            is_kept = True
+            for i, j in qd.static(qd.ndrange(2, 3)):
+                if edge[i] == tri[j]:
+                    is_kept = False
+            i_v_edge, i_v_tri = edge[0], tri[0]
+            tag_edge = contact_info.vertices.tag[i_v_edge]
+            if tag_edge > 0 and tag_edge == contact_info.vertices.tag[i_v_tri]:
                 is_kept = False
-        i_v_edge = edge[0]
-        i_v_tri = tri[0]
-        tag_edge = contact_info.vertices.tag[i_v_edge]
-        if tag_edge > 0 and tag_edge == contact_info.vertices.tag[i_v_tri]:
-            is_kept = False
-        if is_kept:
-            i_t1, i_t2, i_t3 = tri[0], tri[1], tri[2]
-            i_e1, i_e2 = edge[0], edge[1]
-            is_kept = func_is_edge_triangle_intersecting(
-                contact_state.vertices.pos[i_t1, i_b],
-                contact_state.vertices.pos[i_t2, i_b],
-                contact_state.vertices.pos[i_t3, i_b],
-                contact_state.vertices.pos[i_e1, i_b],
-                contact_state.vertices.pos[i_e2, i_b],
-                contact_info.intersection_tolerance[None],
-            )
-        if is_kept:
-            i_x = qd.atomic_add(intersections.n_hits[()], 1)
-            if i_x < intersections.hits_idx.shape[0]:
-                intersections.hits_idx[i_x] = hit
+            if is_kept:
+                is_kept = func_is_edge_triangle_intersecting(
+                    contact_state.vertices.pos[tri[0], i_b],
+                    contact_state.vertices.pos[tri[1], i_b],
+                    contact_state.vertices.pos[tri[2], i_b],
+                    contact_state.vertices.pos[edge[0], i_b],
+                    contact_state.vertices.pos[edge[1], i_b],
+                    contact_info.intersection_tolerance[None],
+                )
+            if is_kept:
+                i_x = qd.atomic_add(intersections.n_hits[()], 1)
+                if i_x < intersections.hits_idx.shape[0]:
+                    intersections.hits_idx[i_x] = hit
 
 
 @qd.func(requires_top_level=True)
@@ -702,6 +830,7 @@ def func_filter_sub_pairs(
     screw_paths: ScrewPaths,
     contact_info: ContactInfo,
     contact_config: qd.template(),
+    dynamic: qd.RuntimeTyped,
     is_edge_edge: qd.template(),
     is_swept: qd.template(),
 ):
@@ -712,40 +841,41 @@ def func_filter_sub_pairs(
     for i_r in range(qd.min(n_sub_pairs, sub_pairs_idx.shape[0])):
         pair = sub_pairs_idx[i_r]
         i_b, i_q, i_a = pair[0], pair[1], pair[2]
-        verts_idx, d_hat, thickness, _, _, _ = func_pair_parameters(i_q, i_a, contact_info, is_edge_edge)
-        x = func_stencil_positions(i_b, verts_idx, contact_state.vertices.pos)
-        end = x
-        if qd.static(is_swept):
-            end = x + func_stencil_positions(i_b, verts_idx, contact_state.vertices.displacement)
-        points_a, points_b = func_split_stencil(x, is_edge_edge)
-        ends_a, ends_b = func_split_stencil(end, is_edge_edge)
-        inflations_a = qd.Vector.zero(gs.qd_float, N_A)
-        inflations_b = qd.Vector.zero(gs.qd_float, 4 - N_A)
-        if qd.static(is_swept and contact_config.has_screw_paths):
-            inflations_a, inflations_b = func_stencil_inflations(
-                i_b, verts_idx, contact_state, screw_paths, is_edge_edge
+        if func_is_clean_contact_env(i_b, dynamic, contact_config.has_cow_topology):
+            verts_idx, d_hat, thickness, _, _, _ = func_pair_parameters(i_q, i_a, contact_info, is_edge_edge)
+            x = func_stencil_positions(i_b, verts_idx, contact_state.vertices.pos)
+            end = x
+            if qd.static(is_swept):
+                end = x + func_stencil_positions(i_b, verts_idx, contact_state.vertices.displacement)
+            points_a, points_b = func_split_stencil(x, is_edge_edge)
+            ends_a, ends_b = func_split_stencil(end, is_edge_edge)
+            inflations_a = qd.Vector.zero(gs.qd_float, N_A)
+            inflations_b = qd.Vector.zero(gs.qd_float, 4 - N_A)
+            if qd.static(is_swept and contact_config.has_screw_paths):
+                inflations_a, inflations_b = func_stencil_inflations(
+                    i_b, verts_idx, contact_state, screw_paths, is_edge_edge
+                )
+            verdict = func_candidate_reach(
+                points_a,
+                points_b,
+                ends_a,
+                ends_b,
+                inflations_a,
+                inflations_b,
+                qd.Vector.zero(gs.qd_float, N_A),
+                qd.Vector.zero(gs.qd_float, 4 - N_A),
+                d_hat + thickness,
+                contact_info.ee_parallel_tolerance[None],
+                True,
             )
-        verdict = func_candidate_reach(
-            points_a,
-            points_b,
-            ends_a,
-            ends_b,
-            inflations_a,
-            inflations_b,
-            speeds_a=qd.Vector.zero(gs.qd_float, N_A),
-            speeds_b=qd.Vector.zero(gs.qd_float, 4 - N_A),
-            band=d_hat + thickness,
-            parallel_tolerance=contact_info.ee_parallel_tolerance[None],
-            is_directional=True,
-        )
-        if verdict == 1:
-            i_pair = qd.atomic_add(contact_pairs.n_pairs[i_kind], 1)
-            if i_pair < max_pairs:
-                func_count_stencil_blocks(verts_idx, contact_pairs.n_blocks, contact_info, is_edge_edge)
-                if qd.static(is_edge_edge):
-                    contact_pairs.ee_idx[i_pair] = pair
-                else:
-                    contact_pairs.pt_idx[i_pair] = pair
+            if verdict == 1:
+                i_pair = qd.atomic_add(contact_pairs.n_pairs[i_kind], 1)
+                if i_pair < max_pairs:
+                    func_count_stencil_blocks(verts_idx, contact_pairs.n_blocks, contact_info, is_edge_edge)
+                    if qd.static(is_edge_edge):
+                        contact_pairs.ee_idx[i_pair] = pair
+                    else:
+                        contact_pairs.pt_idx[i_pair] = pair
 
 
 @qd.func(requires_top_level=True)
@@ -759,6 +889,7 @@ def _func_freeze_lagged_pairs(
     model: qd.template(),
     penetration_errno: int,
     errno: qd.Tensor,
+    dynamic: qd.RuntimeTyped,
 ):
     """Freeze friction pairs, their barrier normal forces and adhesion intensities at the start of the substep."""
     for _ in range(1):
@@ -779,37 +910,32 @@ def _func_freeze_lagged_pairs(
         else:
             pair = contact_pairs.pt_idx[i_pair]
         i_b = pair[0]
-        verts_idx, d_hat, thickness, _, resistance, _ = func_pair_parameters(
-            pair[1], pair[2], contact_info, is_edge_edge
-        )
-        x = func_stencil_positions(i_b, verts_idx, contact_state.vertices.pos_lagged)
-        flag, distance_sq, _ = func_flagged_distance_sq(x, contact_info, is_edge_edge)
-        if not (distance_sq > thickness * thickness):
-            qd.atomic_or(errno[i_b], penetration_errno)
-        is_friction = distance_sq > thickness * thickness and distance_sq < (d_hat + thickness) * (d_hat + thickness)
-        if is_edge_edge and qd.math.popcnt(flag) == 4:
-            edge_a = x[1, :] - x[0, :]
-            edge_b = x[3, :] - x[2, :]
-            if edge_a.cross(edge_b).norm_sqr() < (
-                contact_info.friction_parallel_ratio[None] * edge_a.norm_sqr() * edge_b.norm_sqr()
-            ):
-                is_friction = False
-        if is_friction:
-            normal_force = func_barrier_normal_force(distance_sq, d_hat, thickness, resistance)
-            i_f = qd.atomic_add(lagged_pairs.n_pairs[i_kind], 1)
-            func_count_stencil_blocks(verts_idx, lagged_pairs.n_blocks, contact_info, is_edge_edge)
-            if is_edge_edge:
-                lagged_pairs.ee_idx[i_f] = pair
-                lagged_pairs.ee_flag[i_f] = flag
-                lagged_pairs.ee_normal_force[i_f] = normal_force
-            else:
-                lagged_pairs.pt_idx[i_f] = pair
-                lagged_pairs.pt_flag[i_f] = flag
-                lagged_pairs.pt_normal_force[i_f] = normal_force
-                if qd.static(contact_config.has_adhesion):
-                    lagged_pairs.pt_beta[i_f] = model.func_lagged_beta(
-                        i_b, pair[2], verts_idx, x, adhesion_slots, contact_state, contact_info
-                    )
+        if func_is_clean_contact_env(i_b, dynamic, contact_config.has_cow_topology):
+            verts_idx, d_hat, thickness, _, resistance, _ = func_pair_parameters(
+                pair[1], pair[2], contact_info, is_edge_edge
+            )
+            x = func_stencil_positions(i_b, verts_idx, contact_state.vertices.pos_lagged)
+            is_penetrating, is_friction, flag, distance_sq = func_is_lagged_pair_active(
+                x, d_hat, thickness, contact_info, is_edge_edge
+            )
+            if is_penetrating:
+                qd.atomic_or(errno[i_b], penetration_errno)
+            if is_friction:
+                normal_force = func_barrier_normal_force(distance_sq, d_hat, thickness, resistance)
+                i_f = qd.atomic_add(lagged_pairs.n_pairs[i_kind], 1)
+                func_count_stencil_blocks(verts_idx, lagged_pairs.n_blocks, contact_info, is_edge_edge)
+                if is_edge_edge:
+                    lagged_pairs.ee_idx[i_f] = pair
+                    lagged_pairs.ee_flag[i_f] = flag
+                    lagged_pairs.ee_normal_force[i_f] = normal_force
+                else:
+                    lagged_pairs.pt_idx[i_f] = pair
+                    lagged_pairs.pt_flag[i_f] = flag
+                    lagged_pairs.pt_normal_force[i_f] = normal_force
+                    if qd.static(contact_config.has_adhesion):
+                        lagged_pairs.pt_beta[i_f] = model.func_lagged_beta(
+                            i_b, pair[2], verts_idx, x, adhesion_slots, contact_state, contact_info
+                        )
 
 
 @dataclass(frozen=True)
@@ -846,8 +972,11 @@ class ContactSystem:
         dyn_info: DynInfo | None,
         model: "IPCContactModel",
         options: IPCCouplerOptions,
+        *,
+        has_cow_topology: bool = False,
     ) -> None:
         self._n_envs = n_envs
+        self._has_cow_topology = has_cow_topology
         self._dyn_state = dyn_state
         self._dyn_info = dyn_info
         self._model = model
@@ -878,28 +1007,7 @@ class ContactSystem:
                 CONTACT_TRIANGLES: n_triangles,
                 CONTACT_ELEMENTS: len(element_pairs_resistance),
             },
-            values={
-                "substep_dt": substep_dt,
-                "friction_eps_v": 1e-2,
-                "ccd_eta": 0.2,
-                "ccd_max_iterations": 50000,
-                "hessian_clamp_ratio": 1e-6,
-                "mollifier_ratio": 1e-3,
-                "projection_rank_tolerance": 1e-12,
-                "projection_eigen_tolerance": 1e-15,
-                "projection_max_sweeps": 12,
-                "ee_parallel_tolerance": 1e-6,
-                "friction_parallel_ratio": 1e-3,
-                "intersection_tolerance": 1e-12,
-                "kappa_gap_ratio": 0.01,
-                "kappa_grow": 2.0,
-                "kappa_max_scale": 128.0,
-                "kappa_calm_time": 0.3,
-                "kappa_relax_time": 0.4,
-                "kappa_hysteresis": 2.0,
-                "min_gap_unrecorded": float(np.finfo(gs.np_float).max),
-                "normal_norm_ratio_min": 1e-6,
-            },
+            values=default_contact_info_values(substep_dt, float(np.finfo(gs.np_float).max)),
             unused={
                 HALFPLANES_LABEL: not has_halfplanes,
             },
@@ -1010,6 +1118,7 @@ class ContactSystem:
             has_screw_paths=has_screw_paths,
             has_adhesion=self._model.has_adhesion,
             has_sticky_normals=self._model.has_sticky_normals,
+            has_cow_topology=self._has_cow_topology,
         )
         self.partitions_info = PartitionsInfo(sizes={PARTITIONS: len(self._partitions_n_vertices)})
         partitions_end = np.cumsum(self._partitions_n_vertices)
@@ -1113,161 +1222,159 @@ class ContactSystem:
     # ---------------------- Coupler search & intersection stages (@qd.func) --------------
 
     @qd.func(requires_top_level=True)
-    def func_search(
+    def _func_run_ef(
         self,
         contact_dyn: qd.RuntimeTyped,
+        query_tree_config: qd.template(),
+        query_groups_tree_config: qd.template(),
+        is_swept: qd.template(),
+        is_expanded: qd.template(),
+    ):
+        func_ef_bounds_build(
+            self.contact_state.vertices.pos,
+            self.contact_state.vertices.displacement,
+            self.screw_paths.pivot,
+            self.screw_paths.rotation,
+            self.contact_info.vertices.thickness,
+            self.contact_info.vertices.d_hat,
+            self.contact_info.edges.verts_idx,
+            self.contact_info.triangles.verts_idx,
+            self.broad_phase.bounds,
+            self.broad_phase.groups,
+            self.broad_phase.queries,
+            self.broad_phase.tree,
+            self.broad_phase.groups_queries,
+            self.broad_phase.groups_tree,
+            self.broad_phase.topology,
+            self.broad_phase.tree_config,
+            self.broad_phase.groups_tree_config,
+            qd.static(self.contact_config.has_screw_paths and is_swept),
+            is_swept,
+        )
+        func_ef_query(
+            self.contact_info.vertices.d_hat,
+            self.contact_info.edges.verts_idx,
+            self.contact_info.triangles.verts_idx,
+            self.broad_phase.bounds,
+            self.broad_phase.groups,
+            self.broad_phase.query_list,
+            self.broad_phase.queries,
+            self.broad_phase.tree,
+            contact_dyn.broad_phase.hits,
+            self.broad_phase.groups_queries,
+            self.broad_phase.groups_tree,
+            contact_dyn.broad_phase.groups_hits,
+            contact_dyn.broad_phase.sub_pairs,
+            self.broad_phase.topology,
+            query_tree_config,
+            query_groups_tree_config,
+            is_expanded,
+        )
+
+    @qd.func(requires_top_level=True)
+    def func_search(
+        self,
+        dynamic: qd.RuntimeTyped,
         status: qd.Tensor,
         query_tree_config: qd.template(),
         query_groups_tree_config: qd.template(),
         is_swept: qd.template(),
     ):
         """Run the 14-DOP broad phase and filter PT and EE candidate pairs."""
-        func_ef_bounds_build(
-            self.contact_state.vertices.pos,
-            self.contact_state.vertices.displacement,
-            self.screw_paths.pivot,
-            self.screw_paths.rotation,
-            self.contact_info.vertices.thickness,
-            self.contact_info.vertices.d_hat,
-            self.contact_info.edges.verts_idx,
-            self.contact_info.triangles.verts_idx,
-            self.broad_phase.bounds,
-            self.broad_phase.groups,
-            self.broad_phase.queries,
-            self.broad_phase.tree,
-            self.broad_phase.groups_queries,
-            self.broad_phase.groups_tree,
-            self.broad_phase.topology,
-            self.broad_phase.tree_config,
-            self.broad_phase.groups_tree_config,
-            is_screw=qd.static(self.contact_config.has_screw_paths and is_swept),
-            is_swept=is_swept,
-        )
-        func_ef_query(
-            self.contact_info.vertices.d_hat,
-            self.contact_info.edges.verts_idx,
-            self.contact_info.triangles.verts_idx,
-            self.broad_phase.bounds,
-            self.broad_phase.groups,
-            self.broad_phase.query_list,
-            self.broad_phase.queries,
-            self.broad_phase.tree,
-            contact_dyn.broad_phase.hits,
-            self.broad_phase.groups_queries,
-            self.broad_phase.groups_tree,
-            contact_dyn.broad_phase.groups_hits,
-            contact_dyn.broad_phase.sub_pairs,
-            self.broad_phase.topology,
-            query_tree_config,
-            query_groups_tree_config,
-            is_expanded=True,
-        )
+        if qd.static(self.contact_config.has_cow_topology):
+            self._func_search_impl(
+                dynamic.contact, dynamic, status, query_tree_config, query_groups_tree_config, is_swept
+            )
+        else:
+            self._func_search_impl(dynamic, dynamic, status, query_tree_config, query_groups_tree_config, is_swept)
+
+    @qd.func(requires_top_level=True)
+    def _func_search_impl(
+        self,
+        contact_dyn: qd.RuntimeTyped,
+        dynamic: qd.RuntimeTyped,
+        status: qd.Tensor,
+        query_tree_config: qd.template(),
+        query_groups_tree_config: qd.template(),
+        is_swept: qd.template(),
+    ):
+        self._func_run_ef(contact_dyn, query_tree_config, query_groups_tree_config, is_swept, is_expanded=True)
         for _ in range(1):
-            contact_dyn.pairs.n_pairs[0] = 0
-            contact_dyn.pairs.n_pairs[1] = 0
+            contact_dyn.pairs.n_pairs[0], contact_dyn.pairs.n_pairs[1] = 0, 0
         for i_p, j_p in qd.ndrange(*contact_dyn.pairs.n_blocks.shape):
             contact_dyn.pairs.n_blocks[i_p, j_p] = 0
-        func_filter_sub_pairs(
-            contact_dyn.broad_phase.sub_pairs.pt_idx,
-            contact_dyn.broad_phase.sub_pairs.n_pairs[0],
-            contact_dyn.pairs,
-            self.contact_state,
-            self.screw_paths,
-            self.contact_info,
-            self.contact_config,
-            is_edge_edge=False,
-            is_swept=is_swept,
-        )
-        func_filter_sub_pairs(
-            contact_dyn.broad_phase.sub_pairs.ee_idx,
-            contact_dyn.broad_phase.sub_pairs.n_pairs[1],
-            contact_dyn.pairs,
-            self.contact_state,
-            self.screw_paths,
-            self.contact_info,
-            self.contact_config,
-            is_edge_edge=True,
-            is_swept=is_swept,
-        )
-        for _ in range(1):
-            contact_dyn.broad_phase.sub_pairs.summary[0] = contact_dyn.broad_phase.groups_hits.n_hits[()]
-            contact_dyn.broad_phase.sub_pairs.summary[1] = contact_dyn.broad_phase.hits.n_hits[()]
-            contact_dyn.broad_phase.sub_pairs.summary[2] = contact_dyn.broad_phase.sub_pairs.n_pairs[0]
-            contact_dyn.broad_phase.sub_pairs.summary[3] = contact_dyn.broad_phase.sub_pairs.n_pairs[1]
-            contact_dyn.broad_phase.sub_pairs.summary[4] = contact_dyn.pairs.n_pairs[0]
-            contact_dyn.broad_phase.sub_pairs.summary[5] = contact_dyn.pairs.n_pairs[1]
-            contact_dyn.broad_phase.sub_pairs.summary[6] = (
-                contact_dyn.broad_phase.groups_hits.n_truncated[()] + contact_dyn.broad_phase.hits.n_truncated[()]
+        for i_kind in qd.static(range(2)):
+            is_ee = qd.static(i_kind == 1)
+            func_filter_sub_pairs(
+                contact_dyn.broad_phase.sub_pairs.ee_idx
+                if qd.static(is_ee)
+                else contact_dyn.broad_phase.sub_pairs.pt_idx,
+                contact_dyn.broad_phase.sub_pairs.n_pairs[i_kind],
+                contact_dyn.pairs,
+                self.contact_state,
+                self.screw_paths,
+                self.contact_info,
+                self.contact_config,
+                dynamic,
+                is_ee,
+                is_swept,
             )
+        for _ in range(1):
+            gh, h, sub = qd.static(
+                (contact_dyn.broad_phase.groups_hits, contact_dyn.broad_phase.hits, contact_dyn.broad_phase.sub_pairs)
+            )
+            sub.summary[0], sub.summary[1] = gh.n_hits[()], h.n_hits[()]
+            sub.summary[2], sub.summary[3] = sub.n_pairs[0], sub.n_pairs[1]
+            sub.summary[4], sub.summary[5] = contact_dyn.pairs.n_pairs[0], contact_dyn.pairs.n_pairs[1]
+            sub.summary[6] = gh.n_truncated[()] + h.n_truncated[()]
             is_overflow = (
-                contact_dyn.broad_phase.groups_hits.n_hits[()] > contact_dyn.broad_phase.groups_hits.hits_idx.shape[0]
-                or contact_dyn.broad_phase.hits.n_hits[()] > contact_dyn.broad_phase.hits.hits_idx.shape[0]
-                or contact_dyn.broad_phase.sub_pairs.n_pairs[0] > contact_dyn.broad_phase.sub_pairs.pt_idx.shape[0]
-                or contact_dyn.broad_phase.sub_pairs.n_pairs[1] > contact_dyn.broad_phase.sub_pairs.ee_idx.shape[0]
+                gh.n_hits[()] > gh.hits_idx.shape[0]
+                or h.n_hits[()] > h.hits_idx.shape[0]
+                or sub.n_pairs[0] > sub.pt_idx.shape[0]
+                or sub.n_pairs[1] > sub.ee_idx.shape[0]
                 or contact_dyn.pairs.n_pairs[0] > contact_dyn.pairs.pt_idx.shape[0]
                 or contact_dyn.pairs.n_pairs[1] > contact_dyn.pairs.ee_idx.shape[0]
             )
             if is_overflow:
                 status[()] = status[()] | int(NEWTON_STATUS.SEARCH_OVERFLOW)
-            if contact_dyn.broad_phase.sub_pairs.summary[6] > 0:
+            if sub.summary[6] > 0:
                 status[()] = status[()] | int(NEWTON_STATUS.TRUNCATED)
 
     @qd.func(requires_top_level=True)
     def func_find_intersections(
         self,
-        contact_dyn: qd.RuntimeTyped,
+        dynamic: qd.RuntimeTyped,
         intersections: DOPBVHHits,
         query_tree_config: qd.template(),
         query_groups_tree_config: qd.template(),
     ):
         """Run unswept broad-phase queries and collect edge-triangle intersection triplets."""
-        func_ef_bounds_build(
-            self.contact_state.vertices.pos,
-            self.contact_state.vertices.displacement,
-            self.screw_paths.pivot,
-            self.screw_paths.rotation,
-            self.contact_info.vertices.thickness,
-            self.contact_info.vertices.d_hat,
-            self.contact_info.edges.verts_idx,
-            self.contact_info.triangles.verts_idx,
-            self.broad_phase.bounds,
-            self.broad_phase.groups,
-            self.broad_phase.queries,
-            self.broad_phase.tree,
-            self.broad_phase.groups_queries,
-            self.broad_phase.groups_tree,
-            self.broad_phase.topology,
-            self.broad_phase.tree_config,
-            self.broad_phase.groups_tree_config,
-            is_screw=False,
-            is_swept=False,
-        )
-        func_ef_query(
-            self.contact_info.vertices.d_hat,
-            self.contact_info.edges.verts_idx,
-            self.contact_info.triangles.verts_idx,
-            self.broad_phase.bounds,
-            self.broad_phase.groups,
-            self.broad_phase.query_list,
-            self.broad_phase.queries,
-            self.broad_phase.tree,
-            contact_dyn.broad_phase.hits,
-            self.broad_phase.groups_queries,
-            self.broad_phase.groups_tree,
-            contact_dyn.broad_phase.groups_hits,
-            contact_dyn.broad_phase.sub_pairs,
-            self.broad_phase.topology,
-            query_tree_config,
-            query_groups_tree_config,
-            is_expanded=False,
-        )
-        _func_contact_intersections(contact_dyn.broad_phase.hits, intersections, self.contact_state, self.contact_info)
+        has_cow = qd.static(self.contact_config.has_cow_topology)
+        if qd.static(has_cow):
+            self._func_run_ef(dynamic.contact, query_tree_config, query_groups_tree_config, False, False)
+            _func_contact_intersections(
+                dynamic.contact.broad_phase.hits, intersections, self.contact_state, self.contact_info, dynamic, True
+            )
+        else:
+            self._func_run_ef(dynamic, query_tree_config, query_groups_tree_config, False, False)
+            _func_contact_intersections(
+                dynamic.broad_phase.hits, intersections, self.contact_state, self.contact_info, dynamic, False
+            )
 
     # ---------------------- Newton term system protocol (@qd.func) -----------------------
 
     @qd.func
-    def func_is_staging_short(self, contact_dyn: qd.RuntimeTyped) -> bool:
+    def func_is_staging_short(self, dynamic: qd.RuntimeTyped) -> bool:
         """Count the vertex-space blocks the next assembly writes and tell whether they outgrow their capacity."""
+        is_short = False
+        if qd.static(self.contact_config.has_cow_topology):
+            is_short = self._func_is_staging_short_impl(dynamic.contact, dynamic)
+        else:
+            is_short = self._func_is_staging_short_impl(dynamic, dynamic)
+        return is_short
+
+    @qd.func
+    def _func_is_staging_short_impl(self, contact_dyn: qd.RuntimeTyped, dynamic: qd.RuntimeTyped) -> bool:
         PAIR_SLOTS = qd.static(10)
         n_pt = qd.min(contact_dyn.pairs.n_pairs[0], contact_dyn.pairs.pt_idx.shape[0])
         n_ee = qd.min(contact_dyn.pairs.n_pairs[1], contact_dyn.pairs.ee_idx.shape[0])
@@ -1275,40 +1382,49 @@ class ContactSystem:
         n_fee = qd.min(contact_dyn.lagged_pairs.n_pairs[1], contact_dyn.lagged_pairs.ee_idx.shape[0])
         n_needed = PAIR_SLOTS * (n_pt + n_ee + n_fpt + n_fee)
         if qd.static(self.contact_config.has_halfplanes):
-            n_envs = self.contact_state.vertices.pos.shape[1]
-            n_needed = n_needed + n_envs * self.contact_state.halfplanes.friction_force.shape[0]
+            n_envs_active = self.contact_state.vertices.pos.shape[1]
+            if qd.static(self.contact_config.has_cow_topology):
+                n_envs_active = dynamic.fem.n_clean_envs[()]
+            n_needed = n_needed + n_envs_active * self.contact_state.halfplanes.friction_force.shape[0]
         contact_dyn.blocks.n_needed[()] = n_needed
         return n_needed > contact_dyn.blocks.matrix.triplets_row_idx.shape[0]
 
     @qd.func(requires_top_level=True)
-    def func_init_solve(self, contact_dyn: qd.RuntimeTyped, errno: qd.Tensor):
+    def func_init_solve(self, dynamic: qd.RuntimeTyped, errno: qd.Tensor):
         """Compute the sticky normals, freeze substep friction pairs, sync halfplanes, and update adaptive kappa."""
+        if qd.static(self.contact_config.has_cow_topology):
+            self._func_init_solve_impl(dynamic.contact, dynamic, errno)
+        else:
+            self._func_init_solve_impl(dynamic, dynamic, errno)
+
+    @qd.func(requires_top_level=True)
+    def _func_init_solve_impl(self, contact_dyn: qd.RuntimeTyped, dynamic: qd.RuntimeTyped, errno: qd.Tensor):
+        has_cow = qd.static(self.contact_config.has_cow_topology)
         if qd.static(self.contact_config.has_sticky_normals):
             for i_v, i_b in qd.ndrange(*self.contact_state.vertices_normal.normal_norm_sum.shape):
-                self.contact_state.vertices_normal.normal_sum[i_v, i_b] = qd.Vector.zero(gs.qd_float, 3)
-                self.contact_state.vertices_normal.normal_norm_sum[i_v, i_b] = 0.0
-            # The unnormalized normal of a face weights it by its area
+                if func_is_clean_contact_env(i_b, dynamic, has_cow):
+                    self.contact_state.vertices_normal.normal_sum[i_v, i_b] = qd.Vector.zero(gs.qd_float, 3)
+                    self.contact_state.vertices_normal.normal_norm_sum[i_v, i_b] = 0.0
             for i_t, i_b in qd.ndrange(
                 self.contact_info.triangles.is_shell.shape[0], self.contact_state.vertices_normal.normal.shape[1]
             ):
-                if self.contact_info.triangles.is_shell[i_t]:
+                if func_is_clean_contact_env(i_b, dynamic, has_cow) and self.contact_info.triangles.is_shell[i_t]:
                     tri = self.contact_info.triangles.verts_idx[i_t]
-                    i_v1, i_v2, i_v3 = tri[0], tri[1], tri[2]
-                    x1 = self.contact_state.vertices.pos_lagged[i_v1, i_b]
-                    normal = (self.contact_state.vertices.pos_lagged[i_v2, i_b] - x1).cross(
-                        self.contact_state.vertices.pos_lagged[i_v3, i_b] - x1
+                    x1 = self.contact_state.vertices.pos_lagged[tri[0], i_b]
+                    normal = (self.contact_state.vertices.pos_lagged[tri[1], i_b] - x1).cross(
+                        self.contact_state.vertices.pos_lagged[tri[2], i_b] - x1
                     )
                     normal_norm = normal.norm()
                     for k in qd.static(range(3)):
-                        i_v = tri[k]
-                        qd.atomic_add(self.contact_state.vertices_normal.normal_sum[i_v, i_b], normal)
-                        qd.atomic_add(self.contact_state.vertices_normal.normal_norm_sum[i_v, i_b], normal_norm)
+                        qd.atomic_add(self.contact_state.vertices_normal.normal_sum[tri[k], i_b], normal)
+                        qd.atomic_add(self.contact_state.vertices_normal.normal_norm_sum[tri[k], i_b], normal_norm)
             for i_v, i_b in qd.ndrange(*self.contact_state.vertices_normal.normal_norm_sum.shape):
-                self.contact_state.vertices_normal.normal[i_v, i_b] = func_vertex_normal(
-                    self.contact_state.vertices_normal.normal_sum[i_v, i_b],
-                    self.contact_state.vertices_normal.normal_norm_sum[i_v, i_b],
-                    self.contact_info.normal_norm_ratio_min[None],
-                )
+                if func_is_clean_contact_env(i_b, dynamic, has_cow):
+                    self.contact_state.vertices_normal.normal[i_v, i_b] = func_vertex_normal(
+                        self.contact_state.vertices_normal.normal_sum[i_v, i_b],
+                        self.contact_state.vertices_normal.normal_norm_sum[i_v, i_b],
+                        self.contact_info.normal_norm_ratio_min[None],
+                    )
         _func_freeze_lagged_pairs(
             contact_dyn.pairs,
             contact_dyn.lagged_pairs,
@@ -1319,6 +1435,7 @@ class ContactSystem:
             self._model,
             int(NEWTON_ERROR_CODE.INVALID_INITIAL_STATE),
             errno,
+            dynamic,
         )
         if qd.static(self.contact_config.has_halfplanes):
             for i_h, i_b in qd.ndrange(*self.contact_state.halfplanes.pos.shape):
@@ -1328,67 +1445,76 @@ class ContactSystem:
                 self.contact_state.halfplanes.pos[i_h, i_b] = self._dyn_state.geoms.pos[i_g, i_b]
                 self.contact_state.halfplanes.normal[i_h, i_b] = normal.normalized()
             for i_v, i_h, i_b in qd.ndrange(*self.contact_state.halfplanes.friction_force.shape):
-                thickness = self.contact_info.vertices.thickness[i_v]
-                d_hat = self.contact_info.vertices.d_hat[i_v]
-                normal = self.contact_state.halfplanes.normal[i_h, i_b]
-                distance = normal.dot(
-                    self.contact_state.vertices.pos_lagged[i_v, i_b] - self.contact_state.halfplanes.pos[i_h, i_b]
-                )
-                if not (distance > thickness):
-                    qd.atomic_or(errno[i_b], int(NEWTON_ERROR_CODE.INVALID_INITIAL_STATE))
                 friction_force = gs.qd_float(0.0)
-                if distance < thickness + d_hat and distance > thickness:
-                    i_e_v = self.contact_info.vertices.element_idx[i_v]
-                    i_e_h = self.contact_info.halfplanes_element_idx[i_h]
-                    resistance = self.contact_info.element_pairs.resistance[i_e_v, i_e_h]
-                    friction_force = func_barrier_normal_force(distance * distance, d_hat, thickness, resistance)
+                if func_is_clean_contact_env(i_b, dynamic, has_cow):
+                    thickness, d_hat = self.contact_info.vertices.thickness[i_v], self.contact_info.vertices.d_hat[i_v]
+                    normal = self.contact_state.halfplanes.normal[i_h, i_b]
+                    distance = normal.dot(
+                        self.contact_state.vertices.pos_lagged[i_v, i_b] - self.contact_state.halfplanes.pos[i_h, i_b]
+                    )
+                    if not (distance > thickness):
+                        qd.atomic_or(errno[i_b], int(NEWTON_ERROR_CODE.INVALID_INITIAL_STATE))
+                    if distance < thickness + d_hat and distance > thickness:
+                        i_e_v = self.contact_info.vertices.element_idx[i_v]
+                        i_e_h = self.contact_info.halfplanes_element_idx[i_h]
+                        resistance = self.contact_info.element_pairs.resistance[i_e_v, i_e_h]
+                        friction_force = func_barrier_normal_force(distance * distance, d_hat, thickness, resistance)
                 self.contact_state.halfplanes.friction_force[i_v, i_h, i_b] = friction_force
         for i_v, i_b in qd.ndrange(*self.contact_state.vertices_kappa.scale.shape):
-            dt = self.contact_info.substep_dt[None]
-            gap_ratio = self.contact_info.kappa_gap_ratio[None]
-            n_hold = qd.max(qd.cast(qd.ceil(self.contact_info.kappa_calm_time[None] / dt), gs.qd_int), 1)
-            gap = self.contact_state.vertices_kappa.frame_min_gap[i_v, i_b]
-            scale = self.contact_state.vertices_kappa.scale[i_v, i_b]
-            calm = self.contact_state.vertices_kappa.calm[i_v, i_b]
-            if gap < gap_ratio:
-                calm = 0
-            elif not (gap <= self.contact_info.kappa_hysteresis[None] * gap_ratio):
-                if calm < n_hold:
-                    calm = calm + 1
-                else:
-                    scale = qd.max(scale * qd.exp(-dt / self.contact_info.kappa_relax_time[None]), 1.0)
-            self.contact_state.vertices_kappa.scale[i_v, i_b] = scale
-            self.contact_state.vertices_kappa.calm[i_v, i_b] = calm
-            self.contact_state.vertices_kappa.frame_min_gap[i_v, i_b] = self.contact_info.min_gap_unrecorded[None]
-
-    @qd.func(requires_top_level=True)
-    def func_adapt_parameters(self, envs: NewtonEnvsState):
-        """Grow per-vertex adaptive kappa inside Newton iterations and mark `envs.is_energy_dirty` if grown."""
-        for i_v, i_b in qd.ndrange(*self.contact_state.vertices_kappa.scale.shape):
-            if (
-                envs.is_active[i_b]
-                and self.contact_state.vertices_kappa.iter_min_gap[i_v, i_b] < self.contact_info.kappa_gap_ratio[None]
-            ):
-                scale = self.contact_state.vertices_kappa.scale[i_v, i_b]
-                scale_grown = qd.min(
-                    scale * self.contact_info.kappa_grow[None], self.contact_info.kappa_max_scale[None]
+            if func_is_clean_contact_env(i_b, dynamic, has_cow):
+                scale, calm = func_relax_vertex_kappa(
+                    self.contact_state.vertices_kappa.scale[i_v, i_b],
+                    self.contact_state.vertices_kappa.calm[i_v, i_b],
+                    self.contact_state.vertices_kappa.frame_min_gap[i_v, i_b],
+                    self.contact_info,
                 )
-                if scale_grown > scale:
-                    self.contact_state.vertices_kappa.scale[i_v, i_b] = scale_grown
-                    envs.is_energy_dirty[i_b] = True
-            self.contact_state.vertices_kappa.iter_min_gap[i_v, i_b] = self.contact_info.min_gap_unrecorded[None]
+                self.contact_state.vertices_kappa.scale[i_v, i_b] = scale
+                self.contact_state.vertices_kappa.calm[i_v, i_b] = calm
+                self.contact_state.vertices_kappa.frame_min_gap[i_v, i_b] = self.contact_info.min_gap_unrecorded[None]
 
     @qd.func(requires_top_level=True)
-    def func_assemble(self, newton_rows: NewtonRowsState, envs: NewtonEnvsState, contact_dyn: qd.RuntimeTyped):
+    def func_adapt_parameters(self, envs: NewtonEnvsState, dynamic: qd.RuntimeTyped):
+        """Grow per-vertex adaptive kappa inside Newton iterations and mark `envs.is_energy_dirty` if grown."""
+        has_cow = qd.static(self.contact_config.has_cow_topology)
+        for i_v, i_b in qd.ndrange(*self.contact_state.vertices_kappa.scale.shape):
+            if func_is_clean_contact_env(i_b, dynamic, has_cow):
+                if envs.is_active[i_b]:
+                    scale, did_grow = func_adapt_vertex_kappa(
+                        self.contact_state.vertices_kappa.scale[i_v, i_b],
+                        self.contact_state.vertices_kappa.iter_min_gap[i_v, i_b],
+                        self.contact_info,
+                    )
+                    if did_grow:
+                        self.contact_state.vertices_kappa.scale[i_v, i_b] = scale
+                        envs.is_energy_dirty[i_b] = True
+                self.contact_state.vertices_kappa.iter_min_gap[i_v, i_b] = self.contact_info.min_gap_unrecorded[None]
+
+    @qd.func(requires_top_level=True)
+    def func_assemble(self, newton_rows: NewtonRowsState, envs: NewtonEnvsState, dynamic: qd.RuntimeTyped):
         """Assemble halfplane, barrier, and friction terms in vertex space and sum their blocks per vertex pair."""
+        if qd.static(self.contact_config.has_cow_topology):
+            self._func_assemble_impl(newton_rows, envs, dynamic.contact, dynamic)
+        else:
+            self._func_assemble_impl(newton_rows, envs, dynamic, dynamic)
+
+    @qd.func(requires_top_level=True)
+    def _func_assemble_impl(
+        self,
+        newton_rows: NewtonRowsState,
+        envs: NewtonEnvsState,
+        contact_dyn: qd.RuntimeTyped,
+        dynamic: qd.RuntimeTyped,
+    ):
         PAIR_SLOTS = qd.static(10)
-        n_vertices = self.contact_state.vertices.pos.shape[0]
-        n_envs = self.contact_state.vertices.pos.shape[1]
+        n_vertices, n_envs = self.contact_state.vertices.pos.shape[0], self.contact_state.vertices.pos.shape[1]
         for i_v, i_b in qd.ndrange(n_vertices, n_envs):
             self.contact_state.vertices.gradient[i_v, i_b] = qd.Vector.zero(gs.qd_float, 3)
         slot_start = gs.qd_int(0)
         if qd.static(self.contact_config.has_halfplanes):
-            slot_start = n_envs * self.contact_state.halfplanes.friction_force.shape[0]
+            n_envs_active = n_envs
+            if qd.static(self.contact_config.has_cow_topology):
+                n_envs_active = dynamic.fem.n_clean_envs[()]
+            slot_start = n_envs_active * self.contact_state.halfplanes.friction_force.shape[0]
         n_pt = qd.min(contact_dyn.pairs.n_pairs[0], contact_dyn.pairs.pt_idx.shape[0])
         n_ee = qd.min(contact_dyn.pairs.n_pairs[1], contact_dyn.pairs.ee_idx.shape[0])
         n_fpt = qd.min(contact_dyn.lagged_pairs.n_pairs[0], contact_dyn.lagged_pairs.pt_idx.shape[0])
@@ -1396,7 +1522,14 @@ class ContactSystem:
         for _ in range(1):
             func_set_n_triplets(slot_start + PAIR_SLOTS * (n_pt + n_ee + n_fpt + n_fee), contact_dyn.blocks.matrix)
         if qd.static(self.contact_config.has_halfplanes):
-            _func_assemble_halfplanes(contact_dyn.blocks, self.contact_state, self.contact_info, self._model)
+            _func_assemble_halfplanes(
+                contact_dyn.blocks,
+                self.contact_state,
+                self.contact_info,
+                self._model,
+                dynamic,
+                self.contact_config.has_cow_topology,
+            )
         _func_assemble_pairs(
             slot_start,
             contact_dyn.pairs,
@@ -1417,8 +1550,7 @@ class ContactSystem:
             n_partitions = contact_dyn.blocks.categories_start.shape[0]
             n_entries = contact_dyn.blocks.matrix.n_entries[()]
             category = contact_dyn.blocks.matrix.entries_row_idx[i_entry] // (n_envs * n_vertices)
-            i_p = category // n_partitions
-            j_p = category % n_partitions
+            i_p, j_p = category // n_partitions, category % n_partitions
             if i_entry == 0:
                 contact_dyn.blocks.categories_start[i_p, j_p] = i_entry
             elif contact_dyn.blocks.matrix.entries_row_idx[i_entry - 1] // (n_envs * n_vertices) != category:
@@ -1429,12 +1561,19 @@ class ContactSystem:
                 contact_dyn.blocks.categories_end[i_p, j_p] = i_entry + 1
 
     @qd.func
-    def func_count_blocks(self, contact_dyn: qd.RuntimeTyped, is_bound: qd.template()) -> int:
-        """Count the triplets the routes write, before the assembly as a bound or after it exactly.
+    def func_count_blocks(self, dynamic: qd.RuntimeTyped, is_bound: qd.template()) -> int:
+        """Count the triplets the routes write, before the assembly as a bound or after it exactly."""
+        n_triplets = gs.qd_int(0)
+        if qd.static(self.contact_config.has_cow_topology):
+            n_triplets = self._func_count_blocks_impl(dynamic.contact, dynamic, is_bound)
+        else:
+            n_triplets = self._func_count_blocks_impl(dynamic, dynamic, is_bound)
+        return n_triplets
 
-        The bound (`is_bound`) counts the blocks of the current pairs before their summation, which sizes the capacity.
-        The exact count reads the blocks summed by the last assembly.
-        """
+    @qd.func
+    def _func_count_blocks_impl(
+        self, contact_dyn: qd.RuntimeTyped, dynamic: qd.RuntimeTyped, is_bound: qd.template()
+    ) -> int:
         n_envs = self.contact_state.vertices.pos.shape[1]
         n_triplets = gs.qd_int(0)
         for route in qd.static(self.gradient_routes.items):
@@ -1448,8 +1587,10 @@ class ContactSystem:
             if qd.static(is_bound):
                 n_blocks = contact_dyn.pairs.n_blocks[i_p, j_p] + contact_dyn.lagged_pairs.n_blocks[i_p, j_p]
                 if qd.static(self.contact_config.has_halfplanes and i_p == 0 and j_p == 0):
-                    n_halfplane_vertices = self.contact_state.halfplanes.friction_force.shape[0]
-                    n_blocks = n_blocks + n_envs * n_halfplane_vertices
+                    n_envs_active = n_envs
+                    if qd.static(self.contact_config.has_cow_topology):
+                        n_envs_active = dynamic.fem.n_clean_envs[()]
+                    n_blocks = n_blocks + n_envs_active * self.contact_state.halfplanes.friction_force.shape[0]
             else:
                 n_blocks = contact_dyn.blocks.categories_end[i_p, j_p] - contact_dyn.blocks.categories_start[i_p, j_p]
             n_triplets = n_triplets + route.TRIPLETS_PER_BLOCK * n_blocks
@@ -1457,9 +1598,18 @@ class ContactSystem:
 
     @qd.func(requires_top_level=True)
     def func_write_blocks(
-        self, triplet_start: int, newton_rows: NewtonRowsState, envs: NewtonEnvsState, contact_dyn: qd.RuntimeTyped
+        self, triplet_start: int, newton_rows: NewtonRowsState, envs: NewtonEnvsState, dynamic: qd.RuntimeTyped
     ):
         """Route the contact gradient and the summed vertex-space blocks of the last assembly to the DOF rows."""
+        if qd.static(self.contact_config.has_cow_topology):
+            self._func_write_blocks_impl(triplet_start, newton_rows, envs, dynamic.contact)
+        else:
+            self._func_write_blocks_impl(triplet_start, newton_rows, envs, dynamic)
+
+    @qd.func(requires_top_level=True)
+    def _func_write_blocks_impl(
+        self, triplet_start: int, newton_rows: NewtonRowsState, envs: NewtonEnvsState, contact_dyn: qd.RuntimeTyped
+    ):
         n_envs = self.contact_state.vertices.pos.shape[1]
         i_triplet = triplet_start
         for route in qd.static(self.gradient_routes.items):
@@ -1487,22 +1637,33 @@ class ContactSystem:
             i_triplet = i_triplet + route.TRIPLETS_PER_BLOCK * (entry_end - entry_start)
 
     @qd.func(requires_top_level=True)
-    def func_eval_energy(self, energies: qd.Tensor, envs_mask: qd.Tensor, contact_dyn: qd.RuntimeTyped):
+    def func_eval_energy(self, energies: qd.Tensor, envs_mask: qd.Tensor, dynamic: qd.RuntimeTyped):
         """Accumulate per-environment contact barrier and friction energies into `energies`."""
+        if qd.static(self.contact_config.has_cow_topology):
+            self._func_eval_energy_impl(energies, envs_mask, dynamic.contact, dynamic)
+        else:
+            self._func_eval_energy_impl(energies, envs_mask, dynamic, dynamic)
+
+    @qd.func(requires_top_level=True)
+    def _func_eval_energy_impl(
+        self, energies: qd.Tensor, envs_mask: qd.Tensor, contact_dyn: qd.RuntimeTyped, dynamic: qd.RuntimeTyped
+    ):
         BLOCK_DIM = qd.static(256)
+        has_cow = qd.static(self.contact_config.has_cow_topology)
         n_envs = self.contact_state.vertices.pos.shape[1]
         if qd.static(self.contact_config.has_halfplanes):
             n_hp = self.contact_state.halfplanes.friction_force.shape[0]
             n_total_hp = n_envs * n_hp
             qd.loop_config(block_dim=BLOCK_DIM)
             for i_blk, tid in qd.ndrange((n_total_hp + BLOCK_DIM - 1) // BLOCK_DIM, BLOCK_DIM):
-                i_th = i_blk * BLOCK_DIM + tid
-                i_b_key = gs.qd_int(-1)
-                energy = gs.qd_float(0.0)
+                i_th, i_b_key, energy = i_blk * BLOCK_DIM + tid, gs.qd_int(-1), gs.qd_float(0.0)
                 if i_th < n_total_hp:
-                    i_b = i_th // n_hp
-                    i_v = i_th % n_hp
-                    if envs_mask[i_b] and not self.contact_state.vertices.is_fixed[i_v, i_b]:
+                    i_b, i_v = i_th // n_hp, i_th % n_hp
+                    if (
+                        envs_mask[i_b]
+                        and func_is_clean_contact_env(i_b, dynamic, has_cow)
+                        and not self.contact_state.vertices.is_fixed[i_v, i_b]
+                    ):
                         i_b_key = i_b
                         energy, _gradient, _hessian = self._model.func_halfplanes_terms(
                             i_v, i_b, self.contact_state, self.contact_info, is_assembly=False
@@ -1516,67 +1677,68 @@ class ContactSystem:
         n_total = n_pt + n_ee + n_fpt + n_fee
         qd.loop_config(block_dim=BLOCK_DIM)
         for i_blk, tid in qd.ndrange((n_total + BLOCK_DIM - 1) // BLOCK_DIM, BLOCK_DIM):
-            i_pair = i_blk * BLOCK_DIM + tid
-            i_b_key = gs.qd_int(-1)
-            energy = gs.qd_float(0.0)
+            i_pair, i_b_key, energy = i_blk * BLOCK_DIM + tid, gs.qd_int(-1), gs.qd_float(0.0)
             if i_pair < n_total:
                 pair = qd.Vector.zero(gs.qd_int, 3)
-                flag = gs.qd_int(0)
-                normal_force = gs.qd_float(0.0)
-                beta = gs.qd_float(0.0)
-                is_edge_edge = False
-                is_friction = False
+                flag, normal_force, beta = gs.qd_int(0), gs.qd_float(0.0), gs.qd_float(0.0)
+                is_edge_edge, is_friction = False, False
                 if i_pair < n_pt:
                     pair = contact_dyn.pairs.pt_idx[i_pair]
                 elif i_pair < n_pt + n_ee:
-                    is_edge_edge = True
-                    pair = contact_dyn.pairs.ee_idx[i_pair - n_pt]
+                    is_edge_edge, pair = True, contact_dyn.pairs.ee_idx[i_pair - n_pt]
                 elif i_pair < n_pt + n_ee + n_fpt:
-                    is_friction = True
-                    i_loc = i_pair - n_pt - n_ee
+                    is_friction, i_loc = True, i_pair - n_pt - n_ee
                     pair = contact_dyn.lagged_pairs.pt_idx[i_loc]
                     flag = contact_dyn.lagged_pairs.pt_flag[i_loc]
                     normal_force = contact_dyn.lagged_pairs.pt_normal_force[i_loc]
                     if qd.static(self.contact_config.has_adhesion):
                         beta = contact_dyn.lagged_pairs.pt_beta[i_loc]
                 else:
-                    is_edge_edge = True
-                    is_friction = True
-                    i_loc = i_pair - n_pt - n_ee - n_fpt
+                    is_edge_edge, is_friction, i_loc = True, True, i_pair - n_pt - n_ee - n_fpt
                     pair = contact_dyn.lagged_pairs.ee_idx[i_loc]
                     flag = contact_dyn.lagged_pairs.ee_flag[i_loc]
                     normal_force = contact_dyn.lagged_pairs.ee_normal_force[i_loc]
                 i_b = pair[0]
-                if envs_mask[i_b]:
+                if envs_mask[i_b] and func_is_clean_contact_env(i_b, dynamic, has_cow):
                     i_b_key = i_b
-                    _verts_idx, _flag, _is_active, _gap, energy, _gradient, _hessian = self._model.func_pair_terms(
-                        i_b,
-                        pair[1],
-                        pair[2],
-                        flag,
-                        normal_force,
-                        beta,
-                        self.contact_state,
-                        self.contact_info,
-                        is_assembly=False,
-                        is_edge_edge=is_edge_edge,
-                        is_friction=is_friction,
+                    cs_, ci_ = qd.static((self.contact_state, self.contact_info))
+                    _v, _f, _a, _g, energy, _gr, _he = self._model.func_pair_terms(
+                        i_b, pair[1], pair[2], flag, normal_force, beta, cs_, ci_, False, is_edge_edge, is_friction
                     )
             func_add_by_key(i_b_key, energy, energies)
 
     @qd.func(requires_top_level=True)
-    def func_evolve(self, envs: NewtonEnvsState, contact_dyn: qd.RuntimeTyped, errno: qd.Tensor):
+    def func_evolve(self, envs: NewtonEnvsState, dynamic: qd.RuntimeTyped, errno: qd.Tensor):
         """Evolve the history of the contact model with the state of the substep once it is committed."""
-        self._model.func_evolve(
-            contact_dyn.lagged_pairs, contact_dyn.adhesion_slots, self.contact_state, self.contact_info, errno
-        )
+        if qd.static(self.contact_config.has_cow_topology):
+            self._model.func_evolve(
+                dynamic.contact.lagged_pairs,
+                dynamic.contact.adhesion_slots,
+                self.contact_state,
+                self.contact_info,
+                errno,
+            )
+        else:
+            self._model.func_evolve(
+                dynamic.lagged_pairs, dynamic.adhesion_slots, self.contact_state, self.contact_info, errno
+            )
 
     @qd.func(requires_top_level=True)
-    def func_filter_step(self, envs_mask: qd.Tensor, alpha_max: qd.Tensor, contact_dyn: qd.RuntimeTyped):
+    def func_filter_step(self, envs_mask: qd.Tensor, alpha_max: qd.Tensor, dynamic: qd.RuntimeTyped):
         """Bound per-environment `alpha_max` by conservative CCD of halfplanes, PT, and EE pairs."""
+        if qd.static(self.contact_config.has_cow_topology):
+            self._func_filter_step_impl(envs_mask, alpha_max, dynamic.contact, dynamic)
+        else:
+            self._func_filter_step_impl(envs_mask, alpha_max, dynamic, dynamic)
+
+    @qd.func(requires_top_level=True)
+    def _func_filter_step_impl(
+        self, envs_mask: qd.Tensor, alpha_max: qd.Tensor, contact_dyn: qd.RuntimeTyped, dynamic: qd.RuntimeTyped
+    ):
+        has_cow = qd.static(self.contact_config.has_cow_topology)
         if qd.static(self.contact_config.has_halfplanes):
             for i_v, i_h, i_b in qd.ndrange(*self.contact_state.halfplanes.friction_force.shape):
-                if envs_mask[i_b]:
+                if envs_mask[i_b] and func_is_clean_contact_env(i_b, dynamic, has_cow):
                     eta = self.contact_info.ccd_eta[None]
                     x = self.contact_state.vertices.pos[i_v, i_b]
                     displacement = self.contact_state.vertices.displacement[i_v, i_b]
@@ -1604,70 +1766,45 @@ class ContactSystem:
                 else:
                     pair = contact_dyn.pairs.pt_idx[i_pair]
                 i_b = pair[0]
-                if envs_mask[i_b]:
+                if envs_mask[i_b] and func_is_clean_contact_env(i_b, dynamic, has_cow):
                     verts_idx, _d_hat, thickness, _, _, _ = func_pair_parameters(
                         pair[1], pair[2], self.contact_info, is_edge_edge
                     )
                     x = func_stencil_positions(i_b, verts_idx, self.contact_state.vertices.pos)
-                    displacement = func_stencil_positions(i_b, verts_idx, self.contact_state.vertices.displacement)
-                    points_a, points_b = func_split_stencil(x, is_edge_edge)
-                    displacements_a, displacements_b = func_split_stencil(displacement, is_edge_edge)
-                    eta = self.contact_info.ccd_eta[None]
-                    toc = gs.qd_float(1.0)
-                    is_screw = False
+                    disp = func_stencil_positions(i_b, verts_idx, self.contact_state.vertices.displacement)
+                    is_screw_a, is_screw_b = False, False
+                    screw_a = qd.Matrix.rows([x[0, :], disp[0, :], qd.Vector.zero(gs.qd_float, 3)])
+                    screw_b = qd.Matrix.rows([x[N_A, :], disp[N_A, :], qd.Vector.zero(gs.qd_float, 3)])
                     if qd.static(self.contact_config.has_screw_paths):
-                        i_v_a = verts_idx[0]
-                        i_v_b = verts_idx[N_A]
-                        i_p_a = self.contact_info.vertices.partition_idx[i_v_a]
-                        i_p_b = self.contact_info.vertices.partition_idx[i_v_b]
-                        is_screw_a = self.partitions_info.is_screw_path[i_p_a]
-                        is_screw_b = self.partitions_info.is_screw_path[i_p_b]
-                        is_screw = is_screw_a or is_screw_b
-                        if is_screw:
-                            # A side moving straight turns about its own first vertex by a zero rotation
-                            rotation_a = qd.Vector.zero(gs.qd_float, 3)
-                            pivot_a = self.contact_state.vertices.pos[i_v_a, i_b]
-                            pivot_displacement_a = self.contact_state.vertices.displacement[i_v_a, i_b]
-                            if is_screw_a:
-                                rotation_a = self.screw_paths.rotation[i_v_a, i_b]
-                                pivot_a = self.screw_paths.pivot[i_v_a, i_b]
-                                pivot_displacement_a = self.screw_paths.pivot_displacement[i_v_a, i_b]
-                            rotation_b = qd.Vector.zero(gs.qd_float, 3)
-                            pivot_b = self.contact_state.vertices.pos[i_v_b, i_b]
-                            pivot_displacement_b = self.contact_state.vertices.displacement[i_v_b, i_b]
-                            if is_screw_b:
-                                rotation_b = self.screw_paths.rotation[i_v_b, i_b]
-                                pivot_b = self.screw_paths.pivot[i_v_b, i_b]
-                                pivot_displacement_b = self.screw_paths.pivot_displacement[i_v_b, i_b]
-                            _flag, distance_sq, _ = func_flagged_distance_sq(x, self.contact_info, is_edge_edge)
-                            toc_screw, _n_iters, _status = func_screw_ccd(
-                                points_a,
-                                displacements_a,
-                                rotation_a,
-                                pivot_a,
-                                pivot_displacement_a,
-                                points_b,
-                                displacements_b,
-                                rotation_b,
-                                pivot_b,
-                                pivot_displacement_b,
-                                t_start=0.0,
-                                t_end=1.0,
-                                distance_start=qd.sqrt(distance_sq),
-                                eta=eta,
-                                thickness=thickness,
-                                max_iters=self.contact_info.ccd_max_iterations[None],
-                                is_same_rigid_motion=False,
+                        i_v_a, i_v_b = verts_idx[0], verts_idx[N_A]
+                        is_screw_a = self.partitions_info.is_screw_path[self.contact_info.vertices.partition_idx[i_v_a]]
+                        is_screw_b = self.partitions_info.is_screw_path[self.contact_info.vertices.partition_idx[i_v_b]]
+                        if is_screw_a:
+                            screw_a = qd.Matrix.rows(
+                                [
+                                    self.screw_paths.pivot[i_v_a, i_b],
+                                    self.screw_paths.pivot_displacement[i_v_a, i_b],
+                                    self.screw_paths.rotation[i_v_a, i_b],
+                                ]
                             )
-                            toc = toc_screw
-                    if not is_screw:
-                        toc = func_directional_ccd(
-                            points_a,
-                            points_b,
-                            displacements_a,
-                            displacements_b,
-                            eta,
-                            thickness,
-                            self.contact_info.ccd_max_iterations[None],
-                        )
+                        if is_screw_b:
+                            screw_b = qd.Matrix.rows(
+                                [
+                                    self.screw_paths.pivot[i_v_b, i_b],
+                                    self.screw_paths.pivot_displacement[i_v_b, i_b],
+                                    self.screw_paths.rotation[i_v_b, i_b],
+                                ]
+                            )
+                    toc = func_stencil_ccd(
+                        x,
+                        disp,
+                        thickness,
+                        is_screw_a,
+                        screw_a,
+                        is_screw_b,
+                        screw_b,
+                        self.contact_info,
+                        self.contact_config.has_screw_paths,
+                        is_edge_edge,
+                    )
                     qd.atomic_min(alpha_max[i_b], toc)

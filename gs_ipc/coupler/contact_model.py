@@ -62,7 +62,7 @@ def func_pair_barrier(
     d_hat: float,
     thickness: float,
     kappa: float,
-    contact_info: ContactInfo,
+    contact_info,
     is_edge_edge: bool,
     is_assembly: qd.template(),
 ):
@@ -155,12 +155,124 @@ def func_flagged_friction_frame(flag: int, x_lagged: qd.types.matrix(4, 3), is_e
     return basis, weights
 
 
+@qd.func
+def func_stencil_pair_terms(
+    x: qd.types.matrix(4, 3),
+    x_lagged: qd.types.matrix(4, 3),
+    mollifier_threshold: float,
+    flag_lagged: int,
+    normal_force: float,
+    beta: float,
+    d_hat: float,
+    thickness: float,
+    area_weight: float,
+    resistance: float,
+    friction_mu: float,
+    kappa_scale: float,
+    i_e_a: int,
+    i_e_b: int,
+    contact_info,
+    adhesion_info: qd.template(),
+    has_adhesion: qd.template(),
+    is_assembly: qd.template(),
+    is_edge_edge: bool,
+    is_friction: bool,
+):
+    """Compute barrier, lagged friction, and optional RCC adhesion terms of a single PT or EE stencil."""
+    flag, is_active, gap = gs.qd_int(0), False, gs.qd_float(0.0)
+    energy, gradient, hessian = gs.qd_float(0.0), qd.Vector.zero(gs.qd_float, 12), qd.Matrix.zero(gs.qd_float, 12, 12)
+    dt = contact_info.substep_dt[None]
+    scale = dt * dt * area_weight
+    if is_friction:
+        basis, weights = func_flagged_friction_frame(flag_lagged, x_lagged, is_edge_edge)
+        eps_vh, force = contact_info.friction_eps_v[None] * dt, kappa_scale * normal_force
+        displacements = x - x_lagged
+        energy = func_friction_energy(basis, weights, displacements, force, friction_mu, eps_vh)
+        if qd.static(is_assembly):
+            gradient, hessian = func_friction_gradient_hessian(
+                basis, weights, displacements, force, friction_mu, eps_vh
+            )
+        energy, gradient, hessian = scale * energy, scale * gradient, scale * hessian
+        # The contact area of an adhesive pair is folded into its adhesion coefficients, unlike its friction
+        if qd.static(has_adhesion):
+            if not is_edge_edge and beta > 0.0:
+                c_n = adhesion_info.element_pairs.c_n[i_e_a, i_e_b]
+                c_t = adhesion_info.element_pairs.c_t[i_e_a, i_e_b]
+                rest_gap = thickness + adhesion_info.element_pairs.rest_gap_ratio[i_e_a, i_e_b] * d_hat
+                _a_flag, dist_sq, dist_sq_grad = func_flagged_distance_sq(x, contact_info, is_edge_edge=False)
+                energy = energy + func_adhesion_normal_energy(dist_sq, beta, rest_gap, d_hat, c_n, dt)
+                energy = energy + func_adhesion_tangential_energy(basis, weights, displacements, beta, d_hat, c_t, dt)
+                if qd.static(is_assembly):
+                    gn, hn = func_adhesion_normal_gradient_hessian(
+                        dist_sq, dist_sq_grad, beta, rest_gap, d_hat, c_n, dt
+                    )
+                    gt, ht = func_adhesion_tangential_gradient_hessian(
+                        basis, weights, displacements, beta, d_hat, c_t, dt
+                    )
+                    gradient, hessian = gradient + gn + gt, hessian + hn + ht
+    else:
+        flag, is_active, gap, energy, gradient, hessian = func_pair_barrier(
+            x, mollifier_threshold, d_hat, thickness, resistance * kappa_scale, contact_info, is_edge_edge, is_assembly
+        )
+        energy, gradient, hessian = scale * energy, scale * gradient, scale * hessian
+    return flag, is_active, gap, energy, gradient, hessian
+
+
+@qd.func
+def func_vertex_halfplane_terms(
+    x: qd.types.vector(3),
+    x_lagged: qd.types.vector(3),
+    hp_pos: qd.types.vector(3),
+    hp_normal: qd.types.vector(3),
+    friction_force: float,
+    thickness: float,
+    d_hat: float,
+    kappa_scale: float,
+    resistance: float,
+    friction_mu: float,
+    eps_vh: float,
+    is_assembly: qd.template(),
+):
+    """Compute barrier and lagged friction terms of a vertex against a single fixed halfplane."""
+    energy, gradient, hessian = gs.qd_float(0.0), qd.Vector.zero(gs.qd_float, 3), qd.Matrix.zero(gs.qd_float, 3, 3)
+    is_active, gap, kappa = False, gs.qd_float(0.0), kappa_scale * resistance
+    distance = hp_normal.dot(x - hp_pos)
+    if distance > thickness and distance < thickness + d_hat:
+        is_active, gap = True, (distance - thickness) / d_hat
+        barrier, _, _ = func_barrier(distance * distance, d_hat, thickness, kappa)
+        energy = energy + barrier
+        if qd.static(is_assembly):
+            gp, hp = func_point_halfplane_barrier_gradient_hessian(distance, hp_normal, d_hat, thickness, kappa)
+            gradient, hessian = gradient + gp, hessian + hp
+    if friction_force > 0.0:
+        basis, weights = func_point_halfplane_friction_frame(hp_normal)
+        displacements, force = qd.Matrix.rows([x - x_lagged]), kappa_scale * friction_force
+        energy = energy + func_friction_energy(basis, weights, displacements, force, friction_mu, eps_vh)
+        if qd.static(is_assembly):
+            gp, hp = func_friction_gradient_hessian(basis, weights, displacements, force, friction_mu, eps_vh)
+            gradient, hessian = gradient + gp, hessian + hp
+    return is_active, gap, energy, gradient, hessian
+
+
+@qd.func
+def func_ee_mollifier_threshold(mollifier_ratio: float, rest_len_sq_a: float, rest_len_sq_b: float) -> float:
+    """Compute the edge-edge cross-norm mollifier threshold from rest edge lengths squared."""
+    return mollifier_ratio * rest_len_sq_a * rest_len_sq_b
+
+
+@qd.func
+def func_halfplane_scale(dt: float, area_weight: float, d_hat: float) -> float:
+    """Compute the substep scaling factor `dt^2 * area_weight * d_hat` for vertex-halfplane contact terms."""
+    return dt * dt * area_weight * d_hat
+
+
 @qd.data_oriented
 class IPCContactModel:
     """Log-barrier and lagged friction of point-triangle (PT), edge-edge (EE), and point-halfplane contact stencils."""
 
     has_adhesion = False
     has_sticky_normals = False
+    adhesion_info = None
 
     def __init__(self) -> None:
         self._empty_adhesion_slots = AdhesionSlots(unused=True)
@@ -202,105 +314,75 @@ class IPCContactModel:
         )
         kappa_scale = func_kappa_scale(i_b, verts_idx, contact_state)
         x = func_stencil_positions(i_b, verts_idx, contact_state.vertices.pos)
-        flag, is_active, gap = gs.qd_int(0), False, gs.qd_float(0.0)
-        energy = gs.qd_float(0.0)
-        gradient = qd.Vector.zero(gs.qd_float, 12)
-        hessian = qd.Matrix.zero(gs.qd_float, 12, 12)
-        dt = contact_info.substep_dt[None]
-        scale = dt * dt * area_weight
+        x_lagged = qd.Matrix.zero(gs.qd_float, 4, 3)
         if is_friction:
             x_lagged = func_stencil_positions(i_b, verts_idx, contact_state.vertices.pos_lagged)
-            basis, weights = func_flagged_friction_frame(flag_lagged, x_lagged, is_edge_edge)
-            eps_vh = contact_info.friction_eps_v[None] * contact_info.substep_dt[None]
-            force = kappa_scale * normal_force
-            energy = func_friction_energy(basis, weights, x - x_lagged, force, friction_mu, eps_vh)
-            if qd.static(is_assembly):
-                gradient, hessian = func_friction_gradient_hessian(
-                    basis, weights, x - x_lagged, force, friction_mu, eps_vh
-                )
-            energy, gradient, hessian = scale * energy, scale * gradient, scale * hessian
-            # The contact area of an adhesive pair is folded into its adhesion coefficients, unlike its friction
-            if qd.static(self.has_adhesion):
-                if not is_edge_edge and beta > 0.0:
-                    energy_adhesion, gradient_adhesion, hessian_adhesion = self.func_adhesion_terms(
-                        beta, verts_idx, x, x_lagged, basis, weights, d_hat, thickness, contact_info, is_assembly
-                    )
-                    energy = energy + energy_adhesion
-                    gradient = gradient + gradient_adhesion
-                    hessian = hessian + hessian_adhesion
-        else:
-            mollifier_threshold = gs.qd_float(0.0)
-            if is_edge_edge:
-                mollifier_threshold = (
-                    contact_info.mollifier_ratio[None]
-                    * contact_info.edges.rest_length_sq[i_a_prim]
-                    * contact_info.edges.rest_length_sq[i_b_prim]
-                )
-            flag, is_active, gap, energy, gradient, hessian = func_pair_barrier(
-                x,
-                mollifier_threshold,
-                d_hat,
-                thickness,
-                resistance * kappa_scale,
-                contact_info,
-                is_edge_edge,
-                is_assembly,
+        mollifier_threshold = gs.qd_float(0.0)
+        if not is_friction and is_edge_edge:
+            mollifier_threshold = func_ee_mollifier_threshold(
+                contact_info.mollifier_ratio[None],
+                contact_info.edges.rest_length_sq[i_a_prim],
+                contact_info.edges.rest_length_sq[i_b_prim],
             )
-            energy, gradient, hessian = scale * energy, scale * gradient, scale * hessian
+        i_e_a = contact_info.vertices.element_idx[verts_idx[0]]
+        i_e_b = contact_info.vertices.element_idx[qd.select(is_edge_edge, verts_idx[2], verts_idx[1])]
+        flag, is_active, gap, energy, gradient, hessian = func_stencil_pair_terms(
+            x,
+            x_lagged,
+            mollifier_threshold,
+            flag_lagged,
+            normal_force,
+            beta,
+            d_hat,
+            thickness,
+            area_weight,
+            resistance,
+            friction_mu,
+            kappa_scale,
+            i_e_a,
+            i_e_b,
+            contact_info,
+            self.adhesion_info,
+            self.has_adhesion,
+            is_assembly,
+            is_edge_edge,
+            is_friction,
+        )
         return verts_idx, flag, is_active, gap, energy, gradient, hessian
 
     @qd.func
     def func_halfplanes_terms(
-        self,
-        i_v: int,
-        i_b: int,
-        contact_state: ContactState,
-        contact_info: ContactInfo,
-        is_assembly: qd.template(),
+        self, i_v: int, i_b: int, contact_state: ContactState, contact_info: ContactInfo, is_assembly: qd.template()
     ):
         """Compute barrier and friction terms of a vertex against all fixed scene halfplanes."""
-        x = contact_state.vertices.pos[i_v, i_b]
-        x_lagged = contact_state.vertices.pos_lagged[i_v, i_b]
-        thickness = contact_info.vertices.thickness[i_v]
-        d_hat = contact_info.vertices.d_hat[i_v]
-        kappa_scale = contact_state.vertices_kappa.scale[i_v, i_b]
-        i_e_v = contact_info.vertices.element_idx[i_v]
+        x, x_lagged = contact_state.vertices.pos[i_v, i_b], contact_state.vertices.pos_lagged[i_v, i_b]
+        thickness, d_hat = contact_info.vertices.thickness[i_v], contact_info.vertices.d_hat[i_v]
+        kappa_scale, i_e_v = contact_state.vertices_kappa.scale[i_v, i_b], contact_info.vertices.element_idx[i_v]
         eps_vh = contact_info.friction_eps_v[None] * contact_info.substep_dt[None]
-        energy = gs.qd_float(0.0)
-        gradient = qd.Vector.zero(gs.qd_float, 3)
-        hessian = qd.Matrix.zero(gs.qd_float, 3, 3)
+        energy, gradient, hessian = gs.qd_float(0.0), qd.Vector.zero(gs.qd_float, 3), qd.Matrix.zero(gs.qd_float, 3, 3)
         for i_h in range(contact_state.halfplanes.pos.shape[0]):
             i_e_h = contact_info.halfplanes_element_idx[i_h]
-            kappa = kappa_scale * contact_info.element_pairs.resistance[i_e_v, i_e_h]
-            friction_mu = contact_info.element_pairs.friction_mu[i_e_v, i_e_h]
-            normal = contact_state.halfplanes.normal[i_h, i_b]
-            distance = normal.dot(x - contact_state.halfplanes.pos[i_h, i_b])
-            if distance > thickness and distance < thickness + d_hat:
-                barrier, _, _ = func_barrier(distance * distance, d_hat, thickness, kappa)
-                energy = energy + barrier
-                if qd.static(is_assembly):
-                    gradient_pair, hessian_pair = func_point_halfplane_barrier_gradient_hessian(
-                        distance, normal, d_hat, thickness, kappa
-                    )
-                    gradient = gradient + gradient_pair
-                    hessian = hessian + hessian_pair
-                    gap = (distance - thickness) / d_hat
+            is_active, gap, e_h, g_h, h_h = func_vertex_halfplane_terms(
+                x,
+                x_lagged,
+                contact_state.halfplanes.pos[i_h, i_b],
+                contact_state.halfplanes.normal[i_h, i_b],
+                contact_state.halfplanes.friction_force[i_v, i_h, i_b],
+                thickness,
+                d_hat,
+                kappa_scale,
+                contact_info.element_pairs.resistance[i_e_v, i_e_h],
+                contact_info.element_pairs.friction_mu[i_e_v, i_e_h],
+                eps_vh,
+                is_assembly,
+            )
+            energy = energy + e_h
+            if qd.static(is_assembly):
+                gradient, hessian = gradient + g_h, hessian + h_h
+                if is_active:
                     qd.atomic_min(contact_state.vertices_kappa.frame_min_gap[i_v, i_b], gap)
                     qd.atomic_min(contact_state.vertices_kappa.iter_min_gap[i_v, i_b], gap)
-            friction_force = contact_state.halfplanes.friction_force[i_v, i_h, i_b]
-            if friction_force > 0.0:
-                basis, weights = func_point_halfplane_friction_frame(normal)
-                displacements = qd.Matrix.rows([x - x_lagged])
-                force = kappa_scale * friction_force
-                energy = energy + func_friction_energy(basis, weights, displacements, force, friction_mu, eps_vh)
-                if qd.static(is_assembly):
-                    gradient_pair, hessian_pair = func_friction_gradient_hessian(
-                        basis, weights, displacements, force, friction_mu, eps_vh
-                    )
-                    gradient = gradient + gradient_pair
-                    hessian = hessian + hessian_pair
-        dt = contact_info.substep_dt[None]
-        scale = dt * dt * contact_info.vertices.area_weight[i_v] * d_hat
+        scale = func_halfplane_scale(contact_info.substep_dt[None], contact_info.vertices.area_weight[i_v], d_hat)
         return scale * energy, scale * gradient, scale * hessian
 
 
@@ -373,12 +455,22 @@ def func_adhesion_key_env(key: qd.i64, adhesion_info: AdhesionInfo) -> int:
 
 
 @qd.func
+def _func_adhesion_hash(key: qd.i64, mask: int) -> int:
+    """Mix a 64-bit adhesion key into `[0, mask]` using a splitmix64 finalizer."""
+    h = qd.cast(key, qd.u64)
+    h = (h ^ (h >> qd.u64(30))) * qd.u64(0xBF58476D1CE4E5B9)
+    h = (h ^ (h >> qd.u64(27))) * qd.u64(0x94D049BB133111EB)
+    h = h ^ (h >> qd.u64(31))
+    return qd.cast(h & qd.cast(mask, qd.u64), gs.qd_int)
+
+
+@qd.func
 def func_find_adhesion_slot(key: qd.i64, adhesion_slots: AdhesionSlots) -> int:
     """Return the slot of a key in the adhesion table, or -1 when absent."""
     EMPTY_KEY = qd.static(-1)
     capacity = adhesion_slots.key.shape[0]
-    # A multiplicative hash spreads consecutive keys over the table, whose capacity is a power of two
-    i_slot = qd.cast((key * 1540483477) >> 7, gs.qd_int) & (capacity - 1)
+    mask = capacity - 1
+    i_slot = _func_adhesion_hash(key, mask)
     i_found = -1
     for _ in range(capacity):
         slot_key = adhesion_slots.key[i_slot]
@@ -387,12 +479,12 @@ def func_find_adhesion_slot(key: qd.i64, adhesion_slots: AdhesionSlots) -> int:
             break
         if slot_key == EMPTY_KEY:
             break
-        i_slot = (i_slot + 1) & (capacity - 1)
+        i_slot = (i_slot + 1) & mask
     return i_found
 
 
 @qd.func
-def func_claim_adhesion_slot(key: qd.i64, adhesion_slots: AdhesionSlots, adhesion_status: AdhesionStatus) -> int:
+def func_claim_adhesion_slot(key: qd.i64, adhesion_slots: AdhesionSlots, adhesion_status: qd.RuntimeTyped) -> int:
     """Return the slot of a key in the adhesion table, claiming one when absent, or -1 when the table is full.
 
     A key absent from the table takes the first expired slot of its probe, or else the free slot ending it. A claim
@@ -402,12 +494,13 @@ def func_claim_adhesion_slot(key: qd.i64, adhesion_slots: AdhesionSlots, adhesio
     EMPTY_KEY = qd.static(-1)
     TOMBSTONE_KEY = qd.static(-2)
     capacity = adhesion_slots.key.shape[0]
+    mask = capacity - 1
     i_found = -1
     is_full = False
     # The probe runs to the key or to the free slot ending it before claiming an expired slot, so that a key never
     # holds two slots. A claim losing its slot to another key probes again.
     for _attempt in range(capacity):
-        i_slot = qd.cast((key * 1540483477) >> 7, gs.qd_int) & (capacity - 1)
+        i_slot = _func_adhesion_hash(key, mask)
         i_tombstone = -1
         i_empty = -1
         for _probe in range(capacity):
@@ -418,7 +511,7 @@ def func_claim_adhesion_slot(key: qd.i64, adhesion_slots: AdhesionSlots, adhesio
                 break
             if slot_key == TOMBSTONE_KEY and i_tombstone < 0:
                 i_tombstone = i_slot
-            i_slot = (i_slot + 1) & (capacity - 1)
+            i_slot = (i_slot + 1) & mask
         if i_found < 0:
             i_claim = qd.select(i_tombstone >= 0, i_tombstone, i_empty)
             is_full = i_claim < 0
@@ -438,10 +531,103 @@ def func_claim_adhesion_slot(key: qd.i64, adhesion_slots: AdhesionSlots, adhesio
     return i_found
 
 
+@qd.func
+def func_lookup_adhesion_beta(
+    key: qd.i64,
+    i_e_p: int,
+    i_e_t: int,
+    x_lagged: qd.types.matrix(4, 3),
+    normal_p: qd.types.vector(3),
+    adhesion_slots: AdhesionSlots,
+    adhesion_info: AdhesionInfo,
+) -> float:
+    """Return the lagged adhesion intensity of a PT pair, zero where disabled or sticky faces are disengaged."""
+    is_sticky = func_is_sticky_side(
+        adhesion_info.element_pairs.sticky_mask[i_e_p, i_e_t],
+        x_lagged[0, :],
+        x_lagged[1, :],
+        x_lagged[2, :],
+        x_lagged[3, :],
+        normal_p,
+        adhesion_info.sticky_alignment_min[None],
+    )
+    beta = gs.qd_float(0.0)
+    if adhesion_info.element_pairs.is_enabled[i_e_p, i_e_t] and is_sticky:
+        i_slot = func_find_adhesion_slot(key, adhesion_slots)
+        beta = adhesion_info.element_pairs.beta0[i_e_p, i_e_t]
+        if i_slot >= 0:
+            beta = adhesion_slots.beta[i_slot]
+    return beta
+
+
+@qd.func
+def func_evolve_adhesion_beta(
+    x: qd.types.matrix(4, 3),
+    x_lagged: qd.types.matrix(4, 3),
+    normal_p: qd.types.vector(3),
+    beta: float,
+    flag_lagged: int,
+    d_hat: float,
+    thickness: float,
+    kappa: float,
+    i_e_p: int,
+    i_e_t: int,
+    contact_info,
+    adhesion_info: AdhesionInfo,
+):
+    """Evolve the RCC adhesion intensity of one PT pair over a substep, returning `(beta_next, is_finite)`."""
+    is_sticky = func_is_sticky_side(
+        adhesion_info.element_pairs.sticky_mask[i_e_p, i_e_t],
+        x[0, :],
+        x[1, :],
+        x[2, :],
+        x[3, :],
+        normal_p,
+        adhesion_info.sticky_alignment_min[None],
+    )
+    beta_next, is_finite = gs.qd_float(0.0), True
+    if is_sticky:
+        basis, weights = func_flagged_friction_frame(flag_lagged, x_lagged, is_edge_edge=False)
+        slip = basis.transpose() @ ((x - x_lagged).transpose() @ weights)
+        _flag, distance_sq, _dgrad = func_flagged_distance_sq(x, contact_info, is_edge_edge=False)
+        distance_mid = thickness + 0.5 * d_hat
+        barrier_d_energy, barrier_d_energy_mid = gs.qd_float(0.0), gs.qd_float(0.0)
+        for i_point in range(2):
+            distance_sq_point = qd.select(i_point == 0, distance_sq, distance_mid * distance_mid)
+            d_energy = gs.qd_float(0.0)
+            if distance_sq_point > thickness * thickness and distance_sq_point < (d_hat + thickness) ** 2:
+                _be, d_energy, _bd2 = func_barrier(distance_sq_point, d_hat, thickness, kappa)
+            if i_point == 0:
+                barrier_d_energy = d_energy
+            else:
+                barrier_d_energy_mid = d_energy
+        rate = func_adhesion_beta_rate(
+            qd.sqrt(distance_sq),
+            slip.norm_sqr(),
+            beta,
+            thickness + adhesion_info.element_pairs.rest_gap_ratio[i_e_p, i_e_t] * d_hat,
+            distance_mid,
+            barrier_d_energy,
+            barrier_d_energy_mid,
+            d_hat,
+            adhesion_info.element_pairs.c_n[i_e_p, i_e_t],
+            adhesion_info.element_pairs.c_t[i_e_p, i_e_t],
+            adhesion_info.element_pairs.retention[i_e_p, i_e_t],
+            adhesion_info.element_pairs.relaxation[i_e_p, i_e_t],
+            adhesion_info.element_pairs.growth[i_e_p, i_e_t],
+            adhesion_info.element_pairs.compression_saturation[i_e_p, i_e_t],
+        )
+        beta_trial = beta + contact_info.substep_dt[None] * rate
+        is_finite = qd_isfinite(beta_trial)
+        if is_finite:
+            beta_next = qd.math.clamp(beta_trial, 0.0, 1.0)
+    return beta_next, is_finite
+
+
 # FIXME: quadrants#1039 - the fastcache key misses the fields a data_oriented handler reads through its methods,
 # so the kernels of the adhesion intensity table go without fastcache until the issue is fixed.
 @qd.kernel
-def kernel_init_adhesion_slots(adhesion_slots: AdhesionSlots, adhesion_status: AdhesionStatus):
+def kernel_init_adhesion_slots(adhesion_slots: AdhesionSlots, adhesion_status: qd.RuntimeTyped):
     """Free every slot of an adhesion table."""
     EMPTY_KEY = qd.static(-1)
     for i_slot in range(adhesion_slots.key.shape[0]):
@@ -458,7 +644,7 @@ def kernel_rehash_adhesion_slots(
     betas_from: qd.types.ndarray(),
     ttls_from: qd.types.ndarray(),
     adhesion_slots: AdhesionSlots,
-    adhesion_status: AdhesionStatus,
+    adhesion_status: qd.RuntimeTyped,
 ):
     """Insert the pairs held by the slots of an adhesion table into an empty one, which then holds them alone."""
     EMPTY_KEY = qd.static(-1)
@@ -472,15 +658,16 @@ def kernel_rehash_adhesion_slots(
         key = keys_from[i_slot_from]
         if key >= 0:
             i_slot = func_claim_adhesion_slot(key, adhesion_slots, adhesion_status)
-            adhesion_slots.beta[i_slot] = betas_from[i_slot_from]
-            adhesion_slots.ttl[i_slot] = ttls_from[i_slot_from]
+            if i_slot >= 0:
+                adhesion_slots.beta[i_slot] = betas_from[i_slot_from]
+                adhesion_slots.ttl[i_slot] = ttls_from[i_slot_from]
 
 
 @qd.kernel
 def kernel_clear_adhesion_envs(
     envs_mask: qd.types.ndarray(),
     adhesion_slots: AdhesionSlots,
-    adhesion_status: AdhesionStatus,
+    adhesion_status: qd.RuntimeTyped,
     adhesion_info: AdhesionInfo,
 ):
     """Expire the adhesion intensities of the pairs of the selected environments.
@@ -639,66 +826,15 @@ class RCCAdhesiveContactModel(IPCContactModel):
         normal_p = qd.Vector.zero(gs.qd_float, 3)
         if qd.static(self.has_sticky_normals):
             normal_p = contact_state.vertices_normal.normal[i_v, i_b]
-        is_sticky = func_is_sticky_side(
-            self.adhesion_info.element_pairs.sticky_mask[i_e_p, i_e_t],
-            x_lagged[0, :],
-            x_lagged[1, :],
-            x_lagged[2, :],
-            x_lagged[3, :],
+        return func_lookup_adhesion_beta(
+            func_adhesion_key(i_b, i_v, i_t, self.adhesion_info),
+            i_e_p,
+            i_e_t,
+            x_lagged,
             normal_p,
-            self.adhesion_info.sticky_alignment_min[None],
+            adhesion_slots,
+            self.adhesion_info,
         )
-        beta = gs.qd_float(0.0)
-        if self.adhesion_info.element_pairs.is_enabled[i_e_p, i_e_t] and is_sticky:
-            i_slot = func_find_adhesion_slot(func_adhesion_key(i_b, i_v, i_t, self.adhesion_info), adhesion_slots)
-            beta = self.adhesion_info.element_pairs.beta0[i_e_p, i_e_t]
-            if i_slot >= 0:
-                beta = adhesion_slots.beta[i_slot]
-        return beta
-
-    @qd.func
-    def func_adhesion_terms(
-        self,
-        beta: float,
-        verts_idx: qd.types.vector(4, qd.i32),
-        x: qd.types.matrix(4, 3),
-        x_lagged: qd.types.matrix(4, 3),
-        basis: qd.types.matrix(3, 2),
-        weights: qd.types.vector(4),
-        d_hat: float,
-        thickness: float,
-        contact_info: ContactInfo,
-        is_assembly: qd.template(),
-    ):
-        """Compute the normal and tangential adhesion energy, gradient and Hessian of a lagged PT pair.
-
-        The normal spring acts along the distance of the closest features of the stencil, the tangential one on the
-        slip of the lagged friction frame given by `basis` and `weights`.
-        """
-        i_v = verts_idx[0]
-        i_v_t = verts_idx[1]
-        i_e_p = contact_info.vertices.element_idx[i_v]
-        i_e_t = contact_info.vertices.element_idx[i_v_t]
-        c_n = self.adhesion_info.element_pairs.c_n[i_e_p, i_e_t]
-        c_t = self.adhesion_info.element_pairs.c_t[i_e_p, i_e_t]
-        rest_gap = thickness + self.adhesion_info.element_pairs.rest_gap_ratio[i_e_p, i_e_t] * d_hat
-        dt = contact_info.substep_dt[None]
-        _flag, distance_sq, distance_sq_gradient = func_flagged_distance_sq(x, contact_info, is_edge_edge=False)
-        displacements = x - x_lagged
-        energy = func_adhesion_normal_energy(distance_sq, beta, rest_gap, d_hat, c_n, dt)
-        energy = energy + func_adhesion_tangential_energy(basis, weights, displacements, beta, d_hat, c_t, dt)
-        gradient = qd.Vector.zero(gs.qd_float, 12)
-        hessian = qd.Matrix.zero(gs.qd_float, 12, 12)
-        if qd.static(is_assembly):
-            gradient_n, hessian_n = func_adhesion_normal_gradient_hessian(
-                distance_sq, distance_sq_gradient, beta, rest_gap, d_hat, c_n, dt
-            )
-            gradient_t, hessian_t = func_adhesion_tangential_gradient_hessian(
-                basis, weights, displacements, beta, d_hat, c_t, dt
-            )
-            gradient = gradient_n + gradient_t
-            hessian = hessian_n + hessian_t
-        return energy, gradient, hessian
 
     @qd.func(requires_top_level=True)
     def func_evolve(
@@ -752,72 +888,33 @@ class RCCAdhesiveContactModel(IPCContactModel):
                     i_v, i_t, contact_info, is_edge_edge=False
                 )
                 x = func_stencil_positions(i_b, verts_idx, contact_state.vertices.pos)
+                x_lagged = func_stencil_positions(i_b, verts_idx, contact_state.vertices.pos_lagged)
                 normal_p = qd.Vector.zero(gs.qd_float, 3)
                 if qd.static(self.has_sticky_normals):
                     normal_p = contact_state.vertices_normal.normal[i_v, i_b]
-                is_sticky = func_is_sticky_side(
-                    self.adhesion_info.element_pairs.sticky_mask[i_e_p, i_e_t],
-                    x[0, :],
-                    x[1, :],
-                    x[2, :],
-                    x[3, :],
+                kappa = resistance * func_kappa_scale(i_b, verts_idx, contact_state)
+                beta_next, is_finite = func_evolve_adhesion_beta(
+                    x,
+                    x_lagged,
                     normal_p,
-                    self.adhesion_info.sticky_alignment_min[None],
+                    lagged_pairs.pt_beta[i_pair],
+                    lagged_pairs.pt_flag[i_pair],
+                    d_hat,
+                    thickness,
+                    kappa,
+                    i_e_p,
+                    i_e_t,
+                    contact_info,
+                    self.adhesion_info,
                 )
-                beta_next = gs.qd_float(0.0)
-                is_finite = True
-                if is_sticky:
-                    beta = lagged_pairs.pt_beta[i_pair]
-                    x_lagged = func_stencil_positions(i_b, verts_idx, contact_state.vertices.pos_lagged)
-                    basis, weights = func_flagged_friction_frame(
-                        lagged_pairs.pt_flag[i_pair], x_lagged, is_edge_edge=False
-                    )
-                    slip = basis.transpose() @ ((x - x_lagged).transpose() @ weights)
-                    _flag, distance_sq, _ = func_flagged_distance_sq(x, contact_info, is_edge_edge=False)
-                    kappa = resistance * func_kappa_scale(i_b, verts_idx, contact_state)
-                    distance_mid = thickness + 0.5 * d_hat
-                    # The derivative of the barrier at the distance of the pair and at the middle of the contact band,
-                    # zero outside of the band where the barrier vanishes
-                    barrier_d_energy = gs.qd_float(0.0)
-                    barrier_d_energy_mid = gs.qd_float(0.0)
-                    for i_point in range(2):
-                        distance_sq_point = qd.select(i_point == 0, distance_sq, distance_mid * distance_mid)
-                        d_energy = gs.qd_float(0.0)
-                        if distance_sq_point > thickness * thickness and distance_sq_point < (d_hat + thickness) ** 2:
-                            _, d_energy, _ = func_barrier(distance_sq_point, d_hat, thickness, kappa)
-                        if i_point == 0:
-                            barrier_d_energy = d_energy
-                        else:
-                            barrier_d_energy_mid = d_energy
-                    rate = func_adhesion_beta_rate(
-                        qd.sqrt(distance_sq),
-                        slip.norm_sqr(),
-                        beta,
-                        thickness + self.adhesion_info.element_pairs.rest_gap_ratio[i_e_p, i_e_t] * d_hat,
-                        distance_mid,
-                        barrier_d_energy,
-                        barrier_d_energy_mid,
-                        d_hat,
-                        self.adhesion_info.element_pairs.c_n[i_e_p, i_e_t],
-                        self.adhesion_info.element_pairs.c_t[i_e_p, i_e_t],
-                        self.adhesion_info.element_pairs.retention[i_e_p, i_e_t],
-                        self.adhesion_info.element_pairs.relaxation[i_e_p, i_e_t],
-                        self.adhesion_info.element_pairs.growth[i_e_p, i_e_t],
-                        self.adhesion_info.element_pairs.compression_saturation[i_e_p, i_e_t],
-                    )
-                    # A non-finite rate makes the trial intensity non-finite, which the clamp would hide
-                    beta_trial = beta + contact_info.substep_dt[None] * rate
-                    is_finite = qd_isfinite(beta_trial)
-                    if is_finite:
-                        beta_next = qd.math.clamp(beta_trial, 0.0, 1.0)
-                    else:
-                        qd.atomic_or(errno[i_b], int(NEWTON_ERROR_CODE.NON_FINITE_ADHESION_INTENSITY))
                 if is_finite:
                     i_slot = func_find_adhesion_slot(
                         func_adhesion_key(i_b, i_v, i_t, self.adhesion_info), adhesion_slots
                     )
                     adhesion_slots.beta[i_slot] = beta_next
                     adhesion_slots.ttl[i_slot] = self.adhesion_info.ttl[None]
+                else:
+                    qd.atomic_or(errno[i_b], int(NEWTON_ERROR_CODE.NON_FINITE_ADHESION_INTENSITY))
         for i_slot in range(adhesion_slots.key.shape[0]):
             if (
                 not self.adhesion_status.is_overflow[()]
