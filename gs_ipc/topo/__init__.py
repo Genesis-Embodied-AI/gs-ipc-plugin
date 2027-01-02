@@ -27,6 +27,7 @@ from .transform import (
     derive_shell_region,
     unique_sorted_edges,
     validate_coo_matrix,
+    validate_derived_shell_region,
     validate_entity_transform,
 )
 
@@ -56,5 +57,6 @@ __all__ = [
     "func_resolve_work_item",
     "unique_sorted_edges",
     "validate_coo_matrix",
+    "validate_derived_shell_region",
     "validate_entity_transform",
 ]
