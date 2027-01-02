@@ -1028,9 +1028,10 @@ def _func_mark_active_trees(dyn: qd.RuntimeTyped, active_trees: qd.template(), n
     for i_t in range(dyn.n_trees):
         dyn.scratch.tree_is_active[i_t] = 0
     for i_a in range(n_active_trees):
-        i_t = active_trees[i_a]
-        if i_t >= 0 and i_t < dyn.n_trees:
-            dyn.scratch.tree_is_active[i_t] = 1
+        if i_a >= 0 and i_a < active_trees.shape[0]:
+            i_t = active_trees[i_a]
+            if i_t >= 0 and i_t < dyn.n_trees:
+                dyn.scratch.tree_is_active[i_t] = 1
 
 
 @qd.func(requires_top_level=True)
@@ -1232,10 +1233,11 @@ def func_query_region_bvh(dyn: qd.RuntimeTyped, config: qd.template(), is_symmet
         sc.frontier_state[_F_BUF], sc.frontier_state[_F_MAX], sc.frontier_state[_F_ROUNDS] = 0, 0, 0
     for i_p in range(dyn.root_pairs.n_pairs[()]):
         rp = dyn.root_pairs.pairs[i_p]
-        ra, rb = dyn.spans.root[rp[1]], dyn.spans.root[rp[2]]
-        if ra >= 0 and rb >= 0:
-            if _func_check_region_pair(i_p, ra, rb, dyn, is_symmetric, config):
-                _func_push_frontier(0, i_p, ra, rb, dyn)
+        if rp[1] >= 0 and rp[1] < dyn.n_trees and rp[2] >= 0 and rp[2] < dyn.n_trees:
+            ra, rb = dyn.spans.root[rp[1]], dyn.spans.root[rp[2]]
+            if ra >= 0 and rb >= 0:
+                if _func_check_region_pair(i_p, ra, rb, dyn, is_symmetric, config):
+                    _func_push_frontier(0, i_p, ra, rb, dyn)
     for _ in range(1):
         _func_plan_region_round(0, dyn)
     while qd.graph.do_while(sc.frontier_is_running):
@@ -1260,18 +1262,30 @@ def _k_refit_region(dyn: qd.RuntimeTyped, cfg: qd.template(), act: qd.Tensor, n_
     func_refit_region_bvh(dyn, cfg, act, n_act, all_t)
 
 
+def _resolve_active_trees(dyn: RegionBVHDynamic, active_trees, n_active_trees):
+    if active_trees is None:
+        if n_active_trees is not None:
+            raise ValueError("`n_active_trees` cannot be set when `active_trees` is None.")
+        return dyn.spans.root, 0, True
+    if len(active_trees.shape) != 1:
+        raise ValueError(f"`active_trees` must be 1D, got shape {tuple(active_trees.shape)}.")
+    n_cap = active_trees.shape[0]
+    n_act = n_cap if n_active_trees is None else n_active_trees
+    if not isinstance(n_act, int) or isinstance(n_act, bool) or n_act < 0 or n_act > n_cap:
+        raise ValueError(f"`n_active_trees` ({n_act!r}) must be an int in [0, {n_cap}].")
+    return active_trees, n_act, False
+
+
 def kernel_build_region_bvh(dyn: RegionBVHDynamic, config: RegionBVHConfig, active_trees=None, n_active_trees=None):
     """Build all trees (`active_trees is None`) or the listed active trees of a `RegionBVH` pool."""
-    act = dyn.spans.root if active_trees is None else active_trees
-    n_act = 0 if active_trees is None else (act.shape[0] if n_active_trees is None else int(n_active_trees))
-    _k_build_region(dyn, config, act, n_act, active_trees is None)
+    act, n_act, all_t = _resolve_active_trees(dyn, active_trees, n_active_trees)
+    _k_build_region(dyn, config, act, n_act, all_t)
 
 
 def kernel_refit_region_bvh(dyn: RegionBVHDynamic, config: RegionBVHConfig, active_trees=None, n_active_trees=None):
     """Refit all trees (`active_trees is None`) or the listed active trees of a `RegionBVH` pool."""
-    act = dyn.spans.root if active_trees is None else active_trees
-    n_act = 0 if active_trees is None else (act.shape[0] if n_active_trees is None else int(n_active_trees))
-    _k_refit_region(dyn, config, act, n_act, active_trees is None)
+    act, n_act, all_t = _resolve_active_trees(dyn, active_trees, n_active_trees)
+    _k_refit_region(dyn, config, act, n_act, all_t)
 
 
 @qd.kernel(graph=True)
@@ -1294,6 +1308,14 @@ def _validate_int_tensor(t: torch.Tensor, name: str, *, ndim: int = 1, last_dim:
         lo = 0 if non_neg else -0x80000000
         if wide.numel() > 0 and bool(((wide < lo) | (wide > 0x7FFFFFFF)).any().item()):
             gs.raise_exception(f"`{name}` contains out-of-range integers.")
+    return wide
+
+
+def _validate_root_pairs(pairs: torch.Tensor, name: str, n_trees: int) -> torch.Tensor:
+    wide = _validate_int_tensor(pairs, name, ndim=2, last_dim=3)
+    with torch.inference_mode(False), torch.no_grad():
+        if wide.shape[0] > 0 and bool(((wide < 0).any() | (wide[:, 1:3] >= n_trees).any()).item()):
+            raise ValueError(f"`{name}` must have non-negative env and tree IDs in [0, {n_trees}).")
     return wide
 
 
@@ -1414,7 +1436,7 @@ class RegionBVH:
 
     def set_root_pairs(self, pairs: torch.Tensor) -> None:
         """Write `(M, 3)` `(env, tree_a, tree_b)` root pairs on `gs.device`, growing capacity if needed."""
-        p = _validate_int_tensor(pairs, "pairs", ndim=2, last_dim=3, non_neg=True)
+        p = _validate_root_pairs(pairs, "pairs", self._n_trees)
         if (n_p := p.shape[0]) > (cap := self.root_pairs.pairs.shape[0]):
             new_rp = RegionBVHRootPairs(sizes={REGION_ROOT_PAIRS: _grow_cap(n_p, cap)})
             self._retire(self.root_pairs)
@@ -1426,12 +1448,10 @@ class RegionBVH:
 
     def stage_layout(self, leaf_counts: torch.Tensor, root_pairs: torch.Tensor | None = None):
         """Stage tree spans and optional root pairs (reusing standby pools) without mutating live buffers."""
-        self.abort_staged()
         counts = _validate_int_tensor(leaf_counts, "leaf_counts", non_neg=True)
-        pairs = None
-        if root_pairs is not None:
-            pairs = _validate_int_tensor(root_pairs, "root_pairs", ndim=2, last_dim=3, non_neg=True)
         n_t, n_l = counts.shape[0], (int(counts.sum().item()) if counts.numel() > 0 else 0)
+        pairs = None if root_pairs is None else _validate_root_pairs(root_pairs, "root_pairs", n_t)
+        self.abort_staged()
         tt, tl = _grow_cap(n_t, self.max_trees), _grow_cap(n_l, self.max_leaves)
         n_rp, rp_cap = (None if pairs is None else pairs.shape[0]), self.root_pairs.pairs.shape[0]
         t_rp = rp_cap if n_rp is None else _grow_cap(n_rp, rp_cap)
@@ -1492,6 +1512,7 @@ class RegionBVH:
             self.spans, self.leaves, self.tree, self.scratch = new_pools
         elif pad_sp is not None:
             self._upload_spans(self.spans, self.leaves, self.scratch, pad_sp, n_l)
+        prev_n_trees = self._n_trees
         self._n_trees, self._n_leaves = n_t, n_l
         if new_rp is not None:
             if new_rp is self._standby_rp:
@@ -1500,6 +1521,8 @@ class RegionBVH:
             self.root_pairs = new_rp
         elif pad_rp is not None and n_rp is not None:
             self._upload_rp(self.root_pairs, pad_rp, n_rp)
+        elif n_t < prev_n_trees:
+            self.root_pairs.n_pairs.fill(0)
         return span_out
 
     def abort_staged(self) -> None:
