@@ -273,7 +273,9 @@ def test_shell_region_derivation_parity(mesh_shape, bending):
 
     pos_t, tris_t = _f(pos_np), _i32(tris_np)
     reg = T.derive_shell_region(pos_t, tris_t, thickness=1e-3, rho=200.0, bending=bending, bending_E=2e4)
-    assert all(isinstance(fv, torch.Tensor) and fv.device == gs.device and not fv.is_inference() for fv in reg)
+    assert all(fv.device == gs.device and not fv.is_inference() for fv in reg if isinstance(fv, torch.Tensor))
+    assert torch.equal(reg.source_rest_pos, pos_t) and reg.thickness == 1e-3 and reg.rho == 200.0
+    assert reg.bending == bending and reg.bending_E == 2e4
     ref = build_fem_shell_rest(
         [FEMShell(pos_np, tris_np, V_START, 1e-3, 200.0, 1e4, 5e3, bending, 2e4, 100.0, 1e-3, 0)]
     )
@@ -314,6 +316,41 @@ def test_shell_region_derivation_edge_cases():
     for p_bad, t_bad in ((pos[:1], et), (pos, _i32([[0, 1, 2]]))):
         with pytest.raises(ValueError, match="belong to a triangle"):
             T.derive_shell_region(p_bad, t_bad, thickness=1e-3, rho=200.0, bending=None, bending_E=0.0)
+
+
+def test_validate_derived_shell_region_provenance():
+    pos = _f([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]])
+    tris = _i32([[0, 1, 2], [0, 2, 3]])
+    id_v, id_t = _coo(range(4), range(4), [1.0] * 4, 4, 4), _coo(range(2), range(2), [1.0, 1.0], 2, 2)
+    vt = T.validate_entity_transform(_tf(id_v, id_t, tris), 4, 2, pos, tris)
+    kw = dict(thickness=1e-3, rho=200.0, bending="quadratic", bending_E=1e4)
+    der = T.derive_shell_region(pos, tris, **kw)
+    assert T.validate_derived_shell_region(der, vt, **kw, check_bending=True) is der
+    assert (
+        T.validate_derived_shell_region(
+            der, vt, thickness=1e-3, rho=200.0, bending=None, bending_E=0.0, check_bending=False
+        )
+        is der
+    )
+
+    # Scaled-quad rest_pos with identical connectivity, wrong params, wrong dtype/device/shape, non-DerivedShellRegion
+    der_scaled = T.derive_shell_region(0.5 * pos, tris, **kw)
+    bad_cases = [
+        (der_scaled, kw),
+        (der, {**kw, "thickness": 2e-3}),
+        (der, {**kw, "rho": 100.0}),
+        (der, {**kw, "bending": "hinge"}),
+        (der, {**kw, "bending_E": 2e4}),
+        (der._replace(vertices_mass=der.vertices_mass.to(torch.float32)), kw),
+        (der._replace(vertices_mass=der.vertices_mass.reshape(4, 1)), kw),
+        (der._replace(triangles_verts_idx=der.triangles_verts_idx.to(torch.int64)), kw),
+        ("not_a_derived_region", kw),
+    ]
+    if gs.device.type == "cuda":
+        bad_cases.append((der._replace(vertices_mass=der.vertices_mass.cpu()), kw))
+    for bad_der, call_kw in bad_cases:
+        with pytest.raises(ValueError):
+            T.validate_derived_shell_region(bad_der, vt, **call_kw)
 
 
 def test_cow_column_staging_zero_alloc_and_inference_mode():

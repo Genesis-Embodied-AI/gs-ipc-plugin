@@ -489,17 +489,15 @@ class FEMTopoState:
                         assert s is not None
                         d_shell = None if derived_shells is None else derived_shells.get((r, env))
                         if d_shell is not None:
-                            if (
-                                not isinstance(d_shell, topo.DerivedShellRegion)
-                                or _device_key(d_shell.vertices_mass.device) != _device_key(gs.device)
-                                or _device_key(d_shell.triangles_verts_idx.device) != _device_key(tr.new_tris.device)
-                                or d_shell.vertices_mass.shape != (tr.n_new_verts,)
-                                or d_shell.triangles_verts_idx.shape != tr.new_tris.shape
-                                or not bool(torch.equal(d_shell.triangles_verts_idx, tr.new_tris))
-                            ):
-                                raise ValueError(
-                                    f"derived_shells[{(r, env)}] does not match ValidatedTransform topology."
-                                )
+                            d_shell = topo.validate_derived_shell_region(
+                                d_shell,
+                                tr,
+                                thickness=s.thickness,
+                                rho=s.rho,
+                                bending=s.bending,
+                                bending_E=s.bending_E,
+                                check_bending=True,
+                            )
                             geom = _pack_derived_geom(d_shell, s)
                         else:
                             geom = _derived_geom(tr.new_rest_pos, tr.new_tris, s)
