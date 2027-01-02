@@ -5,9 +5,9 @@ from typing import Generic, TypeVar
 T = TypeVar("T")
 
 
-# FIXME: quadrants#1297 - container-alias detection walks unread host attributes on `@qd.data_oriented` arguments and
-# freezes their initial object IDs on first launch, so replacing a dynamically grown buffer changes the alias key and
-# triggers a full kernel recompilation. Store dynamically grown structs in this plain wrapper until fixed.
+# FIXME: quadrants#1297 - ndarray-backed `qd.Tensor` is not resizeable in place, so growing a buffer requires replacing
+# the enclosing Data struct, which changes container-alias keys on `@qd.data_oriented` owners and triggers full kernel
+# recompilation. Keep dynamically grown structs in this plain wrapper until `qd.Tensor.resize()` is available.
 class DynamicSlot(Generic[T]):
     """Mutable host-side holder for dynamically grown Data structs owned by a `@qd.data_oriented` system."""
 
