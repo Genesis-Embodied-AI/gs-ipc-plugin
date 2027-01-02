@@ -415,6 +415,17 @@ def test_zero_alloc_commit_validation_narrow_int_and_inference(tmp_path):
         with pytest.raises(MemoryError), _Hook(fail=True):
             cow.stage_commit({(1, 1): v1}, current_clean_pos=cp, current_clean_vel=cv)
         assert not cow.is_staged and cow.env_is_mutated.cpu().tolist() == [False, False]
+        v_id = topo.validate_entity_transform(_tr_split(ra, ta, []), tp.n_verts, tp.n_tris, tp.rest_pos, tp.tris)
+        s1 = cow._region_shells[1]
+        ds_split = topo.derive_shell_region(
+            v1.new_rest_pos, v1.new_tris, thickness=s1.thickness, rho=s1.rho, bending=s1.bending, bending_E=s1.bending_E
+        )
+        for bad_ds in (ds_split, "not_a_derived_shell"):
+            with pytest.raises(ValueError):
+                cow.stage_commit(
+                    {(1, 1): v_id}, current_clean_pos=cp, current_clean_vel=cv, derived_shells={(1, 1): bad_ds}
+                )
+            assert not cow.is_staged and cow.env_is_mutated.cpu().tolist() == [False, False]
         ok_ops = ("aten.copy_.default", "aten.slice.Tensor")
         tr2 = _tr_split(v1.new_rest_pos.cpu().numpy(), v1.new_tris.cpu().numpy(), list(range(20)))
         v2 = topo.validate_entity_transform(tr2, v1.n_new_verts, v1.n_new_tris, v1.new_rest_pos, v1.new_tris)
