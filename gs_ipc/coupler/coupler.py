@@ -1324,8 +1324,7 @@ class IPCCoupler(Coupler[IPCCouplerOptions]):
             self._rigid_solver.changelog.refresh(self._rigid_solver.dyn_state.links.pos)
         kernel_forward_vertices(envs_mask, self._kinematic_map_handlers)
 
-    def find_intersections(self) -> torch.Tensor:
-        """Return `(env, edge, triangle)` triplets on `gs.device` where a contact edge intersects a triangle."""
+    def _find_clean_intersections(self) -> torch.Tensor:
         assert self._contact_system is not None
         cs = self._contact_system
         bp = cs.broad_phase
@@ -1350,10 +1349,36 @@ class IPCCoupler(Coupler[IPCCouplerOptions]):
         with torch.inference_mode(False), torch.no_grad():
             triplets = qd_to_torch(intersections.hits_idx, copy=False)[:n_intersections].clone()
         cs.retire(intersections)
+        if self._has_mutated_envs() and self._region_registry is not None and len(triplets) > 0:
+            with torch.inference_mode(False), torch.no_grad():
+                mut_mask = self._region_registry.env_is_mutated.to(dtype=torch.bool, device=gs.device)
+                triplets = triplets[~mut_mask[triplets[:, 0].to(torch.int64)]]
+        return triplets
+
+    def find_intersections(self) -> torch.Tensor:
+        """Return `(env, edge, triangle)` triplets on `gs.device` where a contact edge intersects a triangle."""
+        triplets = self._find_clean_intersections()
+        if self._has_mutated_envs() and self._cow_contact_system is not None:
+            cow_hits = self._cow_contact_system.find_intersections_mutated()
+            if len(cow_hits) > 0:
+                with torch.inference_mode(False), torch.no_grad():
+                    cc = self._cow_contact_system
+                    e_off = torch.cumsum(cc.n_edges, 0, dtype=gs.tc_int) - cc.n_edges
+                    t_off = torch.cumsum(cc.n_tris, 0, dtype=gs.tc_int) - cc.n_tris
+                    b64 = cow_hits[:, 0].to(torch.int64)
+                    mut_triplets = torch.stack(
+                        (
+                            cow_hits[:, 0],
+                            e_off[cow_hits[:, 1].to(torch.int64), b64] + cow_hits[:, 2],
+                            t_off[cow_hits[:, 3].to(torch.int64), b64] + cow_hits[:, 4],
+                        ),
+                        dim=1,
+                    ).to(dtype=triplets.dtype)
+                    triplets = torch.cat((triplets, mut_triplets), dim=0) if len(triplets) > 0 else mut_triplets
         return triplets
 
     def _check_intersections(self) -> None:
-        intersections = self.find_intersections()
+        intersections = self._find_clean_intersections()
         if len(intersections) > 0:
             i_b, i_e, i_t = (int(v) for v in intersections[0].tolist())
             gs.raise_exception(

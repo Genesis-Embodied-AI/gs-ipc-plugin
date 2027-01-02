@@ -38,6 +38,22 @@ class IPCScopedRenderContext(ScopedRenderContext[IPCCoupler]):
         self._meshes: dict[tuple["FEMEntity", int], _CachedMesh] = {}
         self._envs_tensors: dict[int, torch.Tensor] = {}
         self._staged_meshes: dict[tuple["FEMEntity", int], _CachedMesh] | None = None
+        self._entity_meta: dict["FEMEntity", tuple] = {}
+        if self.owner.is_active:
+            for entity in self.owner._fem_solver.entities:
+                self._cache_entity_meta(entity)
+
+    def _cache_entity_meta(self, entity: "FEMEntity") -> tuple:
+        meta = self._entity_meta.get(entity)
+        if meta is None:
+            if len(entity.vgeoms) > 0:
+                surface, seg_keys = entity.vgeoms[0].surface, entity.vgeoms[0].seg_keys
+            else:
+                surface, seg_keys = entity.surface, SegmentationKeys(entity.idx, entity.idx, MeshKey(entity.idx, 0))
+            roles = ShapeRoles.of(entity.idx, is_looks=entity.surface.vis_mode is None, is_debug=False)
+            meta = (surface, seg_keys, roles)
+            self._entity_meta[entity] = meta
+        return meta
 
     def _has_cow(self) -> bool:
         c = self.owner
@@ -64,11 +80,7 @@ class IPCScopedRenderContext(ScopedRenderContext[IPCCoupler]):
     def _build_dynamic_mesh(
         self, entity: "FEMEntity", i_b: int, tris: torch.Tensor, live_pos: torch.Tensor
     ) -> DynamicMesh:
-        if len(entity.vgeoms) > 0:
-            surface, seg_keys = entity.vgeoms[0].surface, entity.vgeoms[0].seg_keys
-        else:
-            surface, seg_keys = entity.surface, SegmentationKeys(entity.idx, entity.idx, MeshKey(entity.idx, 0))
-        roles = ShapeRoles.of(entity.idx, is_looks=entity.surface.vis_mode is None, is_debug=False)
+        surface, seg_keys, roles = self._cache_entity_meta(entity)
         with torch.inference_mode(False), torch.no_grad():
             tris_buf = torch.empty(tris.shape, dtype=gs.tc_int, device=gs.device)
             tris_buf.copy_(tris)

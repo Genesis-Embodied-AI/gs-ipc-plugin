@@ -247,6 +247,15 @@ class _Topology:
                 with torch.inference_mode(False), torch.no_grad():
                     lp0, lq0 = self._link_pose_for_env(link_idx, env)
                     targets_clean = lp0.unsqueeze(0) + gu.transform_by_quat(local_t, lq0.unsqueeze(0).expand(n_sel, 4))
+            if n_sel > 1:
+                with torch.inference_mode(False), torch.no_grad():
+                    uniq, inv = torch.unique(verts_i64, return_inverse=True)
+                    if int(uniq.shape[0]) < n_sel:
+                        order = torch.arange(n_sel, dtype=torch.int64, device=gs.device)
+                        last_pos = torch.full((int(uniq.shape[0]),), -1, dtype=torch.int64, device=gs.device)
+                        last_pos.scatter_reduce_(0, inv, order, reduce="amax", include_self=False)
+                        verts_t = verts_t[last_pos].contiguous()
+                        targets_clean = targets_clean[last_pos].contiguous()
             envs_arg = None if self._coupler.n_envs == 0 else [env]
             self._coupler._fem_solver.set_vertex_constraints(
                 verts_t + entity.v_start, targets_clean, link_idx, is_soft_constraint, stiffness, envs_arg
@@ -299,7 +308,11 @@ class _Topology:
             else:
                 if int(verts_i64.numel()) == 0:
                     return
-                vg = self._check_verts_bounds(verts_i64, entity.n_vertices, entity, env) + entity.v_start
+                vg = self._check_verts_bounds(verts_i64, entity.n_vertices, entity, env)
+                if int(vg.shape[0]) > 1:
+                    with torch.inference_mode(False), torch.no_grad():
+                        vg = torch.unique(vg).to(dtype=gs.tc_int).contiguous()
+                vg = vg + entity.v_start
             envs_arg = None if self._coupler.n_envs == 0 else [env]
             self._coupler._fem_solver.remove_vertex_constraints(vg, envs_idx=envs_arg)
             return
@@ -489,6 +502,7 @@ class _Topology:
             )
 
         validated: dict[tuple[int, int], ValidatedTransform] = {}
+        derived_shells: dict[tuple[int, int], tr.DerivedShellRegion] = {}
         counts: dict[tuple[int, int], tuple[int, int, int]] = {}
         snaps: dict[tuple[int, int], EntityTopology] = {}
         staged_pos: dict[tuple[int, int], torch.Tensor] = {}
@@ -540,7 +554,16 @@ class _Topology:
                                 f"Migrated live triangles for region {r} in env {env} must have strictly positive area."
                             )
 
-                edges_t = tr.unique_sorted_edges(vt.new_tris)
+                tmpl = cow_c._region_templates[r]
+                d_shell = tr.derive_shell_region(
+                    vt.new_rest_pos,
+                    vt.new_tris,
+                    thickness=tmpl.shell_thickness,
+                    rho=tmpl.rho,
+                    bending=tmpl.bending,
+                    bending_E=tmpl.bending_E,
+                )
+                edges_t = d_shell.edges_verts_idx.clone()
                 counts[(r, env)] = (vt.n_new_verts, vt.n_new_tris, int(edges_t.shape[0]))
                 snaps[(r, env)] = EntityTopology(
                     vt.n_new_verts,
@@ -553,6 +576,7 @@ class _Topology:
                 )
                 staged_pos[(r, env)] = new_p
             validated[(r, env)] = vt
+            derived_shells[(r, env)] = d_shell
 
         cm = coupler._contact_model
         clean_as, clean_ai = (
@@ -578,12 +602,14 @@ class _Topology:
                 current_clean_pos=clean_pos,
                 current_clean_vel=clean_vel,
                 clean_constraints_reader=coupler._fem_solver.vertex_constraints,
+                derived_shells=derived_shells,
             )
             cow_c.stage_commit(
                 validated,
                 clean_contact_state=coupler._contact_system.contact_state,
                 clean_adhesion_slots=clean_as,
                 clean_adhesion_info=clean_ai,
+                derived_shells=derived_shells,
             )
             if envs_chk:
                 hit = cow_c.find_staged_intersections(

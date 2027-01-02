@@ -185,7 +185,7 @@ def _expect(exc, fn, match: str | None = None) -> None:
 def test_workspace_static_zero_numpy_shadow_and_hygiene_gates():
     root = pathlib.Path(__file__).resolve().parents[1]
     np_pat = re.compile(r"\bnumpy\b|\bnp\.|\bqd_to_numpy\b|\bfrom_numpy\b|\btensor_to_array\b")
-    bad_pat = re.compile(r"\bhasattr\b|except\s+Exception\b")
+    bad_pat = re.compile(r"\bhasattr\b|\bexcept\b[^\n:]*\b(?:Base)?Exception\b")
 
     shadows = "gs_ipc/ipc/region_bvh.py gs_ipc/coupler/fem_cow.py gs_ipc/coupler/contact_cow.py gs_ipc/coupler/adhesion_cow.py"
     for s in shadows.split():
@@ -208,7 +208,7 @@ def test_workspace_static_zero_numpy_shadow_and_hygiene_gates():
     rt = set(
         "_absorb_external_geometry_mask _sync_fem_render_visibility _sync_fem_skip_post_coupling "
         "_sync_pending_geometry_before_commit _clear_consumed_precommit_geometry _publish_topology_state "
-        "find_intersections _check_intersections preprocess couple reset".split()
+        "_find_clean_intersections find_intersections _check_intersections preprocess couple reset".split()
     )
     found: set[str] = set()
     for n in ast.walk(ast.parse(c_src)):
@@ -613,6 +613,11 @@ def test_atomic_rollback_et_oom_zero_alloc_and_inference_mode(show_viewer, tmp_p
     assert_allclose(rt.get_positions(rcl, 1), p1b, atol=0.0)
     rt.commit(_i32([0]), [sp0], check_intersections=True)
     assert rt.version == 1 and rt.is_mutated(0) and not rt.is_mutated(1)
+    assert len(rsc.sim.coupler.find_intersections()) == 0
+    rt.commit(_i32([1]), [_tf(_id_coo(t1.n_verts), wt_b, _i32(br))], check_intersections=False)
+    rhits = rsc.sim.coupler.find_intersections()
+    assert isinstance(rhits, torch.Tensor) and rhits.device == gs.device and rhits.ndim == 2 and rhits.shape[1] == 3
+    assert len(rhits) > 0 and bool((rhits[:, 0] == 1).any().item()) and not bool((rhits[:, 0] == 0).any().item())
 
     mesh3 = _grid(tmp_path / "c3a.obj", 3, 3, 0.20, 0.20)
     sc = _scene(show_viewer, ic=False)
@@ -693,6 +698,35 @@ def test_atomic_rollback_et_oom_zero_alloc_and_inference_mode(show_viewer, tmp_p
         topo.commit_regions(_i32([0]), [[id0]])
     assert len(fc.column("pos")._retired) == fr0 and len(cc.cols["pos"]._retired) == cr0
 
+    # M1 & M3: warm topology recommit calls derive_shell_region once per slot and makes 0 NumPy calls from gs_ipc
+    sp0_warm = _split_tf(topo.get_topology(cmut, 0))
+    derive_calls, np_from_ipc = [0], []
+
+    def _trace_warm(frame, ev, _arg):
+        if ev != "call":
+            return
+        if frame.f_code.co_name == "derive_shell_region":
+            derive_calls[0] += 1
+        elif (frame.f_globals.get("__name__") or "").split(".")[0] == "numpy":
+            cur = frame.f_back
+            while cur is not None:
+                fn = cur.f_code.co_filename.replace("\\", "/")
+                if "/quadrants/" in fn or "/torch/" in fn:
+                    break
+                if "/gs_ipc/" in fn:
+                    np_from_ipc.append((fn, cur.f_code.co_name, frame.f_code.co_name))
+                    break
+                cur = cur.f_back
+
+    prev = sys.getprofile()
+    sys.setprofile(_trace_warm)
+    try:
+        topo.commit_regions(_i32([0]), [[sp0_warm]])
+    finally:
+        sys.setprofile(prev)
+    assert derive_calls[0] == 1, f"Expected 1 derive_shell_region call, got {derive_calls[0]}"
+    assert np_from_ipc == [], f"Unexpected NumPy calls during warm commit: {np_from_ipc}"
+
     sc.sim.set_gravity(torch.zeros((2, 3), dtype=gs.tc_float))
     np_calls: list[str] = []
     prev = sys.getprofile()
@@ -708,7 +742,11 @@ def test_atomic_rollback_et_oom_zero_alloc_and_inference_mode(show_viewer, tmp_p
     finally:
         sys.setprofile(prev)
     assert np_calls == [], f"Unexpected qd_to_numpy calls: {np_calls}"
-    assert_allclose(topo.get_positions(cmut, 0)[:, 2], torch.full((10,), 0.25, dtype=gs.tc_float), atol=1e-12)
+    assert_allclose(
+        topo.get_positions(cmut, 0)[:, 2],
+        torch.full((topo.get_topology(cmut, 0).n_verts,), 0.25, dtype=gs.tc_float),
+        atol=1e-12,
+    )
 
     sc.reset()
 
@@ -819,6 +857,20 @@ def test_narrow_int64_bounds_validation_on_256_vert_cloth(show_viewer, tmp_path)
         bt = torch.zeros((1,), dtype=bdt, device=gs.device)
         _expect(TypeError, lambda t=bt: topo.set_vertex_constraints(cl, 1, t, p1))
         _expect(TypeError, lambda t=bt: topo.remove_vertex_constraints(cl, 1, t))
+
+    # C1: deterministic last-write-wins for 4096 duplicate verts_idx on both clean env 0 and mutated env 1
+    dup_v = torch.zeros((4096,), dtype=gs.tc_int, device=gs.device)
+    dup_p = torch.arange(4096, dtype=gs.tc_float, device=gs.device)[:, None].expand(4096, 3).contiguous()
+    exp_last = _f([4095.0, 4095.0, 4095.0])
+    vc_clean = sc.sim.fem_solver.vertex_constraints
+    for _ in range(25):
+        topo.set_vertex_constraints(cl, 0, dup_v, dup_p)
+        topo.set_vertex_constraints(cl, 1, dup_v, dup_p)
+        s0 = int(qd_to_torch(vc_clean.vertices_constraint_idx, copy=False)[cl.v_start, 0].item())
+        assert_allclose(qd_to_torch(vc_clean.target_pos, copy=False)[s0, 0], exp_last, atol=0.0)
+        assert_allclose(fc.get_region_constraints(1, 1).target_pos[0], exp_last, atol=0.0)
+    topo.remove_vertex_constraints(cl, 0, dup_v)
+    topo.remove_vertex_constraints(cl, 1, dup_v)
     assert not bool((fc.column("con_meta").read_slice_torch(1, 1)[:, 0] != 0).any().item())
 
 
