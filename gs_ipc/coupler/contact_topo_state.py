@@ -1381,8 +1381,17 @@ class ContactTopoState:
 
 
 @qd.kernel(graph=True)
-def kernel_cow_contact_search(d: qd.RuntimeTyped, st: qd.Tensor, t: qd.template(), is_swept: qd.template()):
-    t.func_search(d, st, is_swept)
+def _kernel_cow_contact_search_unswept(d: qd.RuntimeTyped, st: qd.Tensor, t: qd.template()):
+    t.func_search(d, st, False)
+
+
+@qd.kernel(graph=True)
+def _kernel_cow_contact_search_swept(d: qd.RuntimeTyped, st: qd.Tensor, t: qd.template()):
+    t.func_search(d, st, True)
+
+
+def kernel_cow_contact_search(d: CowContactDynamic, st: qd.Tensor, t: ContactTopoState, is_swept: bool) -> None:
+    (_kernel_cow_contact_search_swept if is_swept else _kernel_cow_contact_search_unswept)(d, st, t)
 
 
 @qd.kernel(graph=True)

@@ -1,5 +1,6 @@
 """Batched retopology of mutable cloth entities: Rev 10 COO transforms, CoW storage, and the region registry."""
 
+from .manager import BatchTopoManager, TopoManager
 from .registry import RegionEnvsState, RegionRegistry
 from .storage import (
     COW_GROW_FACTOR,
@@ -31,6 +32,7 @@ from .transform import (
 )
 
 __all__ = [
+    "BatchTopoManager",
     "COW_GROW_FACTOR",
     "CooMatrix",
     "CowColumn",
@@ -46,6 +48,7 @@ __all__ = [
     "TET",
     "TRI",
     "TopoChannelRegistry",
+    "TopoManager",
     "TopoTransform",
     "VERT",
     "ValidatedTransform",

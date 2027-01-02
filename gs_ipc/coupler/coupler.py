@@ -1,6 +1,7 @@
 """Incremental Potential Contact (IPC) coupler between FEM shells/solids and rigid bodies."""
 
 from collections.abc import Iterator
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -9,19 +10,16 @@ import torch
 import quadrants as qd
 
 import genesis as gs
+import genesis.utils.geom as gu
 from genesis.engine.couplers import Coupler
 from genesis.engine.solvers import FEM_STAGE, RIGID_STAGE, FEMSolver, RigidSolver
 from genesis.engine.state_change import StateChange, Tracker
 from genesis.utils.data import ENVS, ConfigItem, Data, DataItem, DataKind, field, iter_data
-from genesis.utils.misc import (
-    assign_indexed_tensor,
-    indices_to_mask,
-    qd_to_numpy,
-    tensor_to_array,
-)
+from genesis.utils.misc import assign_indexed_tensor, indices_to_mask, qd_to_torch, tensor_to_array
 from gs_ipc.contact import ContactRow, ContactTabular
 from gs_ipc.ipc.dop_bvh import DOP_HITS, DOPBVHHits
 from gs_ipc.materials import IPCCloth, IPCElastic, IPCRigid
+from gs_ipc.numerics.bcoo import func_write_triplet
 from gs_ipc.numerics.newton import (
     NEWTON_ERROR_CODE,
     NEWTON_SEGMENTS,
@@ -43,13 +41,31 @@ from gs_ipc.numerics.newton_rows import (
     NewtonRowsState,
     build_static_bin_plan,
     destroy_newton_rows,
+    func_add_vec3,
     grow_newton_rows,
 )
 from gs_ipc.options import IPCCouplerOptions
+from gs_ipc.topo import (
+    BatchTopoManager,
+    EntityTopology,
+    RegionRegistry,
+    TopoManager,
+    func_cow_slice,
+    func_resolve_work_item,
+)
 from gs_ipc.utils import HandlerGroup
 
 from .contact_model import IPCContactModel, RCCAdhesiveContactModel
-from .contact_system import ContactSystem, SurfacePrimitives
+from .contact_system import ContactDynamic, ContactState, ContactSystem, ScrewPaths, SurfacePrimitives
+from .contact_topo_state import (
+    FEM_PARTITION_IDX,
+    PROXY_PARTITION_IDX,
+    ContactTopoState,
+    CowContactDynamic,
+    RegionSurfaceTemplate,
+    kernel_cow_contact_search,
+    kernel_cow_evolve,
+)
 from .fem_system import (
     FEMShell,
     FEMSystem,
@@ -59,6 +75,7 @@ from .fem_system import (
     build_fem_tet_rest,
 )
 from .fem_terms import BaraffWitkinMembrane, DihedralBending, FEMInertia, QuadraticBending, StableNeoHookean3D
+from .fem_topo_state import FEMCowDynamic, FEMCowHandlers, FEMTopoState
 from .rigid_contact_proxy_system import RigidContactProxySystem, build_contact_proxies
 from .rigid_solver_adapter import RigidSolverAdapter, validate_rigid_options
 
@@ -76,6 +93,25 @@ class CouplerErrno(Data, kind=DataKind.STATE, shape=(ENVS,)):
     errno: qd.Tensor = field(int)
 
 
+def _empty_surface_primitives() -> SurfacePrimitives:
+    """Return an empty `SurfacePrimitives` bundle with 0 vertices, 0 edges, and 0 triangles."""
+    zf, zi = np.zeros(0, dtype=gs.np_float), np.zeros(0, dtype=gs.np_int)
+    return SurfacePrimitives(
+        zf,
+        zf,
+        zf,
+        zi,
+        zi,
+        zi,
+        np.zeros((0, 2), dtype=gs.np_int),
+        zf,
+        zf,
+        np.zeros((0, 3), dtype=gs.np_int),
+        zf,
+        np.zeros(0, dtype=bool),
+    )
+
+
 def _concat_surface_primitives(a: SurfacePrimitives, b: SurfacePrimitives) -> SurfacePrimitives:
     """Concatenate two contact surface primitive bundles, offsetting vertex indices of `b`."""
     n_verts_a = len(a.vertices_body_idx)
@@ -86,6 +122,330 @@ def _concat_surface_primitives(a: SurfacePrimitives, b: SurfacePrimitives) -> Su
             for name, vals_a, vals_b in zip(SurfacePrimitives._fields, a, b)
         )
     )
+
+
+@dataclass(frozen=True)
+class CouplerDynamic:
+    """Combined dynamic buffers passed as a single `qd.RuntimeTyped` argument when mutable cloths exist."""
+
+    contact: ContactDynamic
+    fem: FEMCowDynamic
+    contact_cow: CowContactDynamic
+
+
+@qd.func
+def _cow_get(col: qd.RuntimeTyped, r: int, b: int, v: int, n_envs: int):
+    i0, _ = func_cow_slice(col, r, b, n_envs)
+    return col.pool.data[i0 + v]
+
+
+@qd.func
+def _cow_set(col: qd.RuntimeTyped, r: int, b: int, v: int, n_envs: int, val):
+    i0, _ = func_cow_slice(col, r, b, n_envs)
+    col.pool.data[i0 + v] = val
+
+
+@qd.data_oriented
+class CowContactBridge:
+    """Bridges `FEMTopoState`, `RigidContactProxySystem`, and `ContactTopoState` inside `NewtonStages`."""
+
+    def __init__(
+        self,
+        cow_contact: ContactTopoState,
+        contact_state: ContactState,
+        screw_paths: ScrewPaths,
+        *,
+        n_envs: int,
+        n_fem_verts_clean: int,
+        r0_proxy_vert_start: int,
+        n_proxy_verts: int,
+        has_moving_proxies: bool,
+        has_halfplanes: bool,
+        has_adhesion: bool,
+    ) -> None:
+        self._cow_contact, self._contact_state, self._screw_paths = cow_contact, contact_state, screw_paths
+        self._n_envs, self._n_fem_verts_clean = n_envs, n_fem_verts_clean
+        self._r0_proxy_vert_start, self._n_proxy_verts = r0_proxy_vert_start, n_proxy_verts
+        self._has_moving_proxies, self._has_halfplanes, self._has_adhesion = (
+            has_moving_proxies,
+            has_halfplanes,
+            has_adhesion,
+        )
+        self._halfplanes_pos = contact_state.halfplanes.pos if has_halfplanes else cow_contact.dummy_halfplanes_pos
+        self._halfplanes_normal = (
+            contact_state.halfplanes.normal if has_halfplanes else cow_contact.dummy_halfplanes_normal
+        )
+
+    def build(self, stages: NewtonStages) -> None:
+        """Register bridge hooks into DOF, term, sorted-assembly, energy, step-filter, and evolution stages."""
+        stages.dofs.add(self)
+        stages.terms.add(_CowContactTermAdapter(self))
+        stages.sorted_assembles.add(self)
+        stages.energies.add(self)
+        stages.step_filters.add(self)
+        if self._has_adhesion:
+            stages.state_evolutions.add(self)
+
+    @qd.func
+    def _write_screw_row(self, cc: qd.RuntimeTyped, b: int, vw: int, vc: int, n_envs: qd.template()):
+        sp = qd.Matrix.rows(
+            [
+                self._screw_paths.pivot[vc, b],
+                self._screw_paths.pivot_displacement[vc, b],
+                self._screw_paths.rotation[vc, b],
+            ]
+        )
+        _cow_set(cc.screw_paths, 0, b, vw, n_envs, sp)
+
+    @qd.func(requires_top_level=True)
+    def func_forward_vertices(self, dynamic: qd.RuntimeTyped):
+        """Publish mutated FEM nodes and Region 0 rigid proxies into `dynamic.contact_cow`."""
+        self._forward_impl(dynamic.fem, dynamic.contact_cow)
+
+    @qd.func(requires_top_level=True)
+    def _forward_impl(self, fem_dyn: qd.RuntimeTyped, cc: qd.RuntimeTyped):
+        n_e = qd.static(self._n_envs)
+        for i_item in range(fem_dyn.nodes_sched.total_items[()]):
+            r, b, v = func_resolve_work_item(i_item, fem_dyn.nodes_sched)
+            if r >= 0:
+                x = _cow_get(fem_dyn.pos, r, b, v, n_e)
+                _cow_set(cc.pos, r, b, v, n_e, x)
+                _cow_set(cc.pos_lagged, r, b, v, n_e, x)
+                _cow_set(cc.displacement, r, b, v, n_e, qd.Vector.zero(gs.qd_float, 3))
+                _cow_set(cc.is_fixed, r, b, v, n_e, _cow_get(fem_dyn.is_fixed, r, b, v, n_e))
+                _cow_set(cc.dof_idx, r, b, v, n_e, _cow_get(fem_dyn.dof_idx, r, b, v, n_e))
+        if qd.static(self._n_proxy_verts > 0):
+            for i_pv, b in qd.ndrange(self._n_proxy_verts, n_e):
+                if fem_dyn.env_is_mutated[b]:
+                    vc, vw = self._n_fem_verts_clean + i_pv, self._r0_proxy_vert_start + i_pv
+                    _cow_set(cc.pos, 0, b, vw, n_e, self._contact_state.vertices.pos[vc, b])
+                    _cow_set(cc.pos_lagged, 0, b, vw, n_e, self._contact_state.vertices.pos_lagged[vc, b])
+                    _cow_set(cc.displacement, 0, b, vw, n_e, self._contact_state.vertices.displacement[vc, b])
+                    _cow_set(cc.is_fixed, 0, b, vw, n_e, self._contact_state.vertices.is_fixed[vc, b])
+                    _cow_set(cc.dof_idx, 0, b, vw, n_e, self._contact_state.vertices.dof_idx[vc, b])
+                    if qd.static(self._has_moving_proxies):
+                        self._write_screw_row(cc, b, vw, vc, n_e)
+        for v, b in qd.ndrange(self._n_fem_verts_clean, n_e):
+            if fem_dyn.env_is_mutated[b]:
+                self._contact_state.vertices.is_fixed[v, b] = True
+
+    @qd.func(requires_top_level=True)
+    def func_sync_proxy_sweeps(self, dynamic: qd.RuntimeTyped):
+        """Copy proxy vertex sweeps and screw paths into `dynamic.contact_cow` before swept broad phase & CCD."""
+        if qd.static(self._n_proxy_verts > 0):
+            n_e = qd.static(self._n_envs)
+            for i_pv, b in qd.ndrange(self._n_proxy_verts, n_e):
+                if dynamic.fem.env_is_mutated[b]:
+                    vc, vw = self._n_fem_verts_clean + i_pv, self._r0_proxy_vert_start + i_pv
+                    _cow_set(
+                        dynamic.contact_cow.displacement,
+                        0,
+                        b,
+                        vw,
+                        n_e,
+                        self._contact_state.vertices.displacement[vc, b],
+                    )
+                    if qd.static(self._has_moving_proxies):
+                        self._write_screw_row(dynamic.contact_cow, b, vw, vc, n_e)
+
+    @qd.func
+    def func_count_rows(self, dynamic: qd.RuntimeTyped) -> int:
+        return gs.qd_int(0)
+
+    @qd.func(requires_top_level=True)
+    def func_init_solve(self, envs: NewtonEnvsState, dynamic: qd.RuntimeTyped):
+        pass
+
+    @qd.func(requires_top_level=True)
+    def func_derive_solve_scope(self, newton_rows: NewtonRowsState, envs: NewtonEnvsState, dynamic: qd.RuntimeTyped):
+        self._derive_scope_impl(dynamic.fem, dynamic.contact_cow)
+
+    @qd.func(requires_top_level=True)
+    def _derive_scope_impl(self, fem_dyn: qd.RuntimeTyped, cc: qd.RuntimeTyped):
+        n_e = qd.static(self._n_envs)
+        for i_item in range(fem_dyn.nodes_sched.total_items[()]):
+            r, b, v = func_resolve_work_item(i_item, fem_dyn.nodes_sched)
+            if r >= 0:
+                _cow_set(cc.is_fixed, r, b, v, n_e, _cow_get(fem_dyn.is_fixed, r, b, v, n_e))
+                _cow_set(cc.dof_idx, r, b, v, n_e, _cow_get(fem_dyn.dof_idx, r, b, v, n_e))
+        if qd.static(self._n_proxy_verts > 0):
+            for i_pv, b in qd.ndrange(self._n_proxy_verts, n_e):
+                if fem_dyn.env_is_mutated[b]:
+                    vc, vw = self._n_fem_verts_clean + i_pv, self._r0_proxy_vert_start + i_pv
+                    _cow_set(cc.is_fixed, 0, b, vw, n_e, self._contact_state.vertices.is_fixed[vc, b])
+                    _cow_set(cc.dof_idx, 0, b, vw, n_e, self._contact_state.vertices.dof_idx[vc, b])
+        for v, b in qd.ndrange(self._n_fem_verts_clean, n_e):
+            if fem_dyn.env_is_mutated[b]:
+                self._contact_state.vertices.is_fixed[v, b] = True
+
+    @qd.func(requires_top_level=True)
+    def _copy_disp(self, mask: qd.Tensor, fem_dyn: qd.RuntimeTyped, cc: qd.RuntimeTyped):
+        n_e = qd.static(self._n_envs)
+        for i_item in range(fem_dyn.nodes_sched.total_items[()]):
+            r, b, v = func_resolve_work_item(i_item, fem_dyn.nodes_sched)
+            if r >= 0 and mask[b]:
+                _cow_set(cc.displacement, r, b, v, n_e, _cow_get(fem_dyn.displacement, r, b, v, n_e))
+
+    @qd.func(requires_top_level=True)
+    def func_retrieve_solution(self, newton_rows: NewtonRowsState, envs: NewtonEnvsState, dynamic: qd.RuntimeTyped):
+        self._copy_disp(envs.is_active, dynamic.fem, dynamic.contact_cow)
+
+    @qd.func(requires_top_level=True)
+    def func_scale_direction(self, envs_mask: qd.Tensor, scale: qd.Tensor, dynamic: qd.RuntimeTyped):
+        self._copy_disp(envs_mask, dynamic.fem, dynamic.contact_cow)
+
+    @qd.func(requires_top_level=True)
+    def func_step_forward(self, envs_mask: qd.Tensor, alpha: qd.Tensor, errno: qd.Tensor, dynamic: qd.RuntimeTyped):
+        self._step_forward_impl(envs_mask, dynamic.fem, dynamic.contact_cow)
+
+    @qd.func(requires_top_level=True)
+    def _step_forward_impl(self, envs_mask: qd.Tensor, fem_dyn: qd.RuntimeTyped, cc: qd.RuntimeTyped):
+        n_e = qd.static(self._n_envs)
+        for i_item in range(fem_dyn.nodes_sched.total_items[()]):
+            r, b, v = func_resolve_work_item(i_item, fem_dyn.nodes_sched)
+            if r >= 0 and envs_mask[b]:
+                _cow_set(cc.pos, r, b, v, n_e, _cow_get(fem_dyn.pos_next, r, b, v, n_e))
+        if qd.static(self._has_moving_proxies):
+            for i_pv, b in qd.ndrange(self._n_proxy_verts, n_e):
+                if fem_dyn.env_is_mutated[b] and envs_mask[b]:
+                    vc, vw = self._n_fem_verts_clean + i_pv, self._r0_proxy_vert_start + i_pv
+                    _cow_set(cc.pos, 0, b, vw, n_e, self._contact_state.vertices.pos[vc, b])
+                    sp = _cow_get(cc.screw_paths, 0, b, vw, n_e)
+                    sp[0, :] = self._screw_paths.pivot[vc, b]
+                    _cow_set(cc.screw_paths, 0, b, vw, n_e, sp)
+
+    @qd.func(requires_top_level=True)
+    def func_commit_solve(self, envs: NewtonEnvsState, errno: qd.Tensor, dynamic: qd.RuntimeTyped):
+        pass
+
+    @qd.func(requires_top_level=True)
+    def func_term_init_solve(self, dynamic: qd.RuntimeTyped, errno: qd.Tensor):
+        self._cow_contact.func_init_solve(dynamic.contact_cow, self._halfplanes_pos, self._halfplanes_normal, errno)
+
+    @qd.func(requires_top_level=True)
+    def func_adapt_parameters(self, envs: NewtonEnvsState, dynamic: qd.RuntimeTyped):
+        self._cow_contact.func_adapt_parameters(dynamic.contact_cow, envs)
+
+    @qd.func
+    def func_is_staging_short(self, dynamic: qd.RuntimeTyped) -> bool:
+        return self._is_short_impl(dynamic.contact_cow)
+
+    @qd.func
+    def _is_short_impl(self, cc: qd.RuntimeTyped) -> bool:
+        is_short = False
+        if qd.static(self._has_moving_proxies):
+            if cc.mutated_verts_schedule.total_items[()] > 0:
+                tot = (
+                    qd.min(cc.pairs.n_pairs[0], cc.pairs.pt_idx.shape[0])
+                    + qd.min(cc.pairs.n_pairs[1], cc.pairs.ee_idx.shape[0])
+                    + qd.min(cc.lagged_pairs.n_pairs[0], cc.lagged_pairs.pt_idx.shape[0])
+                    + qd.min(cc.lagged_pairs.n_pairs[1], cc.lagged_pairs.ee_idx.shape[0])
+                )
+                is_short = 10 * tot > cc.proxy_blocks.entry_idx.shape[0]
+        return is_short
+
+    @qd.func(requires_top_level=True)
+    def func_assemble(self, newton_rows: NewtonRowsState, envs: NewtonEnvsState, dynamic: qd.RuntimeTyped):
+        pass
+
+    @qd.func
+    def func_count_blocks(self, dynamic: qd.RuntimeTyped, is_bound: qd.template()) -> int:
+        n_mut, n_t = self._n_envs - dynamic.fem.n_clean_envs[()], gs.qd_int(0)
+        if n_mut > 0:
+            bnd = self._cow_contact.func_count_triplets_bound(dynamic.contact_cow)
+            n_t = 3 * bnd + n_mut * self._n_proxy_verts if qd.static(self._has_moving_proxies) else bnd
+        return n_t
+
+    @qd.func(requires_top_level=True)
+    def func_write_blocks(self, t0: int, nrows: NewtonRowsState, envs: NewtonEnvsState, dynamic: qd.RuntimeTyped):
+        self._write_blocks_impl(t0, self.func_count_blocks(dynamic, False), nrows, dynamic.fem, dynamic.contact_cow)
+
+    @qd.func(requires_top_level=True)
+    def _write_blocks_impl(
+        self, t0: int, n_alloc: int, nrows: NewtonRowsState, fem_dyn: qd.RuntimeTyped, cc: qd.RuntimeTyped
+    ):
+        n_e = qd.static(self._n_envs)
+        self._cow_contact.func_assemble_to_rows(t0, nrows, cc, self._halfplanes_pos, self._halfplanes_normal)
+        if qd.static(self._has_moving_proxies):
+            rtol = self._cow_contact.contact_info.projection_rank_tolerance[None]
+            etol = self._cow_contact.contact_info.projection_eigen_tolerance[None]
+            ms = self._cow_contact.contact_info.projection_max_sweeps[None]
+            for i_pv, b in qd.ndrange(self._n_proxy_verts, n_e):
+                if fem_dyn.env_is_mutated[b]:
+                    v = self._r0_proxy_vert_start + i_pv
+                    if not _cow_get(cc.is_fixed, 0, b, v, n_e):
+                        dof, g = _cow_get(cc.dof_idx, 0, b, v, n_e), _cow_get(cc.gradient, 0, b, v, n_e)
+                        lev = _cow_get(cc.pos, 0, b, v, n_e) - _cow_get(cc.screw_paths, 0, b, v, n_e)[0, :]
+                        func_add_vec3(nrows.gradient, dof, g)
+                        func_add_vec3(nrows.gradient, dof + 3, lev.cross(g))
+                        curv = 0.5 * (g.outer_product(lev) + lev.outer_product(g)) - g.dot(lev) * qd.Matrix.identity(
+                            gs.qd_float, 3
+                        )
+                        blk = gu.qd_project_psd(curv, 3, rtol, etol, ms)
+                        it = t0 + qd.atomic_add(cc.proxy_blocks.n_fem_triplets[()], 1)
+                        func_write_triplet(it, dof + 3, dof + 3, blk, nrows.matrix, True)
+            n_pb = qd.select(
+                cc.mutated_verts_schedule.total_items[()] > 0,
+                qd.min(cc.proxy_blocks.n_blocks[()], cc.proxy_blocks.entry_idx.shape[0]),
+                0,
+            )
+            for i_pb in range(n_pb):
+                e, blk = cc.proxy_blocks.entry_idx[i_pb], cc.proxy_blocks.block[i_pb]
+                b, ra, va, rb, vb = e[0], e[1], e[2], e[3], e[4]
+                if not _cow_get(cc.is_fixed, ra, b, va, n_e) and not _cow_get(cc.is_fixed, rb, b, vb, n_e):
+                    da, db = _cow_get(cc.dof_idx, ra, b, va, n_e), _cow_get(cc.dof_idx, rb, b, vb, n_e)
+                    if _cow_get(cc.vert_meta, ra, b, va, n_e)[3] == FEM_PARTITION_IDX:
+                        lev = _cow_get(cc.pos, rb, b, vb, n_e) - _cow_get(cc.screw_paths, rb, b, vb, n_e)[0, :]
+                        it = t0 + qd.atomic_add(cc.proxy_blocks.n_fem_triplets[()], 2)
+                        func_write_triplet(it, da, db, blk, nrows.matrix, True)
+                        func_write_triplet(it + 1, da, db + 3, -blk @ gu.qd_vec_to_skew(lev), nrows.matrix, True)
+                    else:
+                        la = _cow_get(cc.pos, ra, b, va, n_e) - _cow_get(cc.screw_paths, ra, b, va, n_e)[0, :]
+                        lb = _cow_get(cc.pos, rb, b, vb, n_e) - _cow_get(cc.screw_paths, rb, b, vb, n_e)[0, :]
+                        si, sj = gu.qd_vec_to_skew(la), gu.qd_vec_to_skew(lb)
+                        btt, btr, brr = blk, -blk @ sj, -si @ blk @ sj
+                        if va != vb:
+                            bt = blk.transpose()
+                            btt, btr, brr = btt + bt, btr - bt @ si, brr - sj @ bt @ si
+                        it = t0 + qd.atomic_add(cc.proxy_blocks.n_fem_triplets[()], 3)
+                        func_write_triplet(it, da, da, btt, nrows.matrix, True)
+                        func_write_triplet(it + 1, da, da + 3, btr, nrows.matrix, True)
+                        func_write_triplet(it + 2, da + 3, da + 3, brr, nrows.matrix, True)
+        n_w = cc.proxy_blocks.n_fem_triplets[()]
+        for off in range(qd.max(n_alloc - n_w, 0)):
+            func_write_triplet(t0 + n_w + off, 0, 0, qd.Matrix.zero(gs.qd_float, 3, 3), nrows.matrix, True)
+
+    @qd.func(requires_top_level=True)
+    def func_eval_energy(self, energies: qd.Tensor, envs_mask: qd.Tensor, dynamic: qd.RuntimeTyped):
+        self._cow_contact.func_eval_energy(
+            dynamic.contact_cow, self._halfplanes_pos, self._halfplanes_normal, energies, envs_mask
+        )
+
+    @qd.func(requires_top_level=True)
+    def func_filter_step(self, envs_mask: qd.Tensor, alpha_max: qd.Tensor, dynamic: qd.RuntimeTyped):
+        self._cow_contact.func_filter_step(
+            dynamic.contact_cow, self._halfplanes_pos, self._halfplanes_normal, envs_mask, alpha_max
+        )
+
+    @qd.func(requires_top_level=True)
+    def func_evolve(self, envs: NewtonEnvsState, dynamic: qd.RuntimeTyped, errno: qd.Tensor):
+        self._cow_contact.func_evolve_adhesion(dynamic.contact_cow, envs, errno)
+
+
+@qd.data_oriented
+class _CowContactTermAdapter:
+    """Thin `TermHandlers` adapter disambiguating `func_init_solve(dynamic, errno)` from `DofHandlers.func_init_solve`."""
+
+    def __init__(self, bridge: CowContactBridge) -> None:
+        self._bridge = bridge
+
+    @qd.func(requires_top_level=True)
+    def func_init_solve(self, dynamic: qd.RuntimeTyped, errno: qd.Tensor):
+        self._bridge.func_term_init_solve(dynamic, errno)
+
+    @qd.func(requires_top_level=True)
+    def func_adapt_parameters(self, envs: NewtonEnvsState, dynamic: qd.RuntimeTyped):
+        self._bridge.func_adapt_parameters(envs, dynamic)
 
 
 def _build_auto_contact_tabular(
@@ -228,6 +588,27 @@ def kernel_check_intersections(
     contact_system.func_find_intersections(contact_dyn, intersections, query_tree_config, query_groups_tree_config)
 
 
+@qd.kernel(graph=True)
+def kernel_cow_predict_and_forward(
+    dynamic: qd.RuntimeTyped, fem_cow_handlers: qd.template(), cow_contact_bridge: qd.template()
+):
+    """Run CoW FEM free prediction and forward mutated FEM and Region 0 proxy vertices to CoW contact."""
+    fem_cow_handlers.func_predict(dynamic)
+    cow_contact_bridge.func_forward_vertices(dynamic)
+
+
+@qd.kernel(graph=True)
+def kernel_cow_forward_vertices(dynamic: qd.RuntimeTyped, cow_contact_bridge: qd.template()):
+    """Forward mutated FEM and Region 0 proxy vertices to CoW contact outside a substep prediction."""
+    cow_contact_bridge.func_forward_vertices(dynamic)
+
+
+@qd.kernel(graph=True)
+def kernel_cow_sync_proxy_sweeps(dynamic: qd.RuntimeTyped, cow_contact_bridge: qd.template()):
+    """Synchronize Region 0 proxy sweeps and screw paths into CoW contact before swept broad phase."""
+    cow_contact_bridge.func_sync_proxy_sweeps(dynamic)
+
+
 class IPCCoupler(Coupler[IPCCouplerOptions]):
     """Incremental Potential Contact (IPC) coupler between FEM shells/solids and rigid bodies.
 
@@ -270,8 +651,37 @@ class IPCCoupler(Coupler[IPCCouplerOptions]):
 
         self._envs_is_started: torch.Tensor | None = None
         self._pending_geometry_mask: torch.Tensor | None = None
+        self._unabsorbed_geom_records: list[object] = []
         self._rigid_geom_tracker: Tracker | None = None
         self._fem_geom_tracker: Tracker | None = None
+
+        self._has_mutable_topology = False
+        self._region_registry: RegionRegistry | None = None
+        self._fem_cow_state: FEMTopoState | None = None
+        self._fem_cow_handlers: FEMCowHandlers | None = None
+        self._cow_contact_system: ContactTopoState | None = None
+        self._cow_contact_bridge: CowContactBridge | None = None
+        self._immutable_region0_spans: dict[object, slice] = {}
+        self._n_fem_surface_verts = 0
+        self._n_proxy_verts = 0
+        self._topo_manager: TopoManager | BatchTopoManager | None = None
+
+    @property
+    def topo(self) -> TopoManager | BatchTopoManager:
+        """Public Rev 10 topology manager (`TopoManager` when `n_envs == 0`, `BatchTopoManager` when `n_envs >= 1`)."""
+        if self._topo_manager is None:
+            gs.raise_exception("IPCCoupler.topo is only available after the scene is built.")
+        return self._topo_manager
+
+    @property
+    def _dynamic(self):
+        assert self._contact_system is not None
+        if not self._has_mutable_topology:
+            return self._contact_system.dynamic
+        assert self._fem_cow_state is not None and self._cow_contact_system is not None
+        return CouplerDynamic(
+            self._contact_system.dynamic, self._fem_cow_state.dynamic, self._cow_contact_system.dynamic
+        )
 
     @property
     def is_active(self) -> bool:
@@ -304,6 +714,7 @@ class IPCCoupler(Coupler[IPCCouplerOptions]):
         fem_entities = self._fem_solver.entities
         self._is_active = len(fem_entities) > 0
         if not self._is_active:
+            self._topo_manager = TopoManager(self) if self.n_envs == 0 else BatchTopoManager(self)
             self._is_built = True
             return
 
@@ -443,8 +854,19 @@ class IPCCoupler(Coupler[IPCCouplerOptions]):
                         element_idx=element.id,
                     )
                 )
+        is_mutable = [
+            isinstance(entity.material, IPCCloth) and bool(entity.material.mutable_topology) for entity in fem_entities
+        ]
+        self._has_mutable_topology = any(is_mutable)
+        if self._has_mutable_topology and tets:
+            gs.raise_exception(
+                "IPCCoupler does not yet support combining mutable_topology=True cloth with volumetric "
+                "FEM.Elastic/IPCElastic entities."
+            )
+
         surface, surface_node_idx = build_fem_contact_surface(shells, tets, self.options)
         n_fem_surface_verts = len(surface_node_idx)
+        self._n_fem_surface_verts = n_fem_surface_verts
         n_fem_bodies = int(surface.vertices_body_idx.max(initial=-1)) + 1
         rigids_element_idx = {entity.idx: element.id for entity, element in zip(rigid_entities, rigids_element)}
         contact_proxies = (
@@ -491,6 +913,8 @@ class IPCCoupler(Coupler[IPCCouplerOptions]):
         else:
             self._contact_model = IPCContactModel()
 
+        self._n_proxy_verts = len(contact_proxies.vertices_proxy_idx) if has_proxies else 0
+
         dyn_state = self._rigid_solver.dyn_state if self._rigid_solver.is_active else None
         dyn_info = self._rigid_solver.dyn_info if self._rigid_solver.is_active else None
         self._contact_system = ContactSystem(
@@ -506,6 +930,7 @@ class IPCCoupler(Coupler[IPCCouplerOptions]):
             dyn_info=dyn_info,
             model=self._contact_model,
             options=self.options,
+            has_cow_topology=self._has_mutable_topology,
         )
         nodes_mass = np.zeros(self._fem_solver.n_vertices, dtype=gs.np_float)
         shell_rest = build_fem_shell_rest(shells) if shells else None
@@ -592,6 +1017,21 @@ class IPCCoupler(Coupler[IPCCouplerOptions]):
             )
         self._contact_system.build(self._newton_stages)
 
+        if self._has_mutable_topology:
+            self._build_cow_subsystems(
+                fem_entities,
+                shells,
+                is_mutable,
+                contact_proxies,
+                element_pairs,
+                element_pairs_friction_mu,
+                element_pairs_resistance,
+                [e.id for e in halfplanes_element],
+                has_moving_proxies,
+                tabular.has_adhesion,
+                substep_dt,
+            )
+
         n_segments = len(self._newton_stages.dofs.items)
         static_plan = build_static_bin_plan(self._newton_stages.assembles.static_patterns)
         self._newton_stages.assembles.static_patterns.clear()
@@ -648,37 +1088,244 @@ class IPCCoupler(Coupler[IPCCouplerOptions]):
             self._rigid_geom_tracker = Tracker(self._rigid_solver.changelog, StateChange.GEOMETRY, follow_commits=False)
         self._fem_geom_tracker = Tracker(self._fem_solver.changelog, StateChange.GEOMETRY, follow_commits=False)
         self._consume_trackers()
+        self._topo_manager = TopoManager(self) if self.n_envs == 0 else BatchTopoManager(self)
         self._is_built = True
 
+    def _build_cow_subsystems(
+        self, fem_entities, shells, is_mutable, contact_proxies, element_pairs, mu, res, hp_idx, has_mov, has_adh, dt
+    ) -> None:
+        assert self._fem_system is not None and self._contact_system is not None and self._newton_stages is not None
+        per_shell, clean_t0, t_cur = [], [], 0
+        for i_b, sh in enumerate(shells):
+            sp, _ = build_fem_contact_surface([sh._replace(v_start=0)], [], self.options)
+            tag = 0 if self.options.enable_self_collision else (2 + i_b)
+            per_shell.append(
+                sp._replace(
+                    vertices_body_idx=np.full(len(sh.pos), i_b, dtype=gs.np_int),
+                    vertices_tag=np.full(len(sh.pos), tag, dtype=gs.np_int),
+                )
+            )
+            clean_t0.append(t_cur)
+            t_cur += len(sh.tris)
+
+        r0_surf, r0_cv, r0_ct, r0_rp = _empty_surface_primitives(), [], [], []
+        self._immutable_region0_spans, imm_v, imm_t, imm_e = {}, 0, 0, 0
+        for i, (ent, sh, mut) in enumerate(zip(fem_entities, shells, is_mutable)):
+            if not mut:
+                nv, sp = len(sh.pos), per_shell[i]
+                self._immutable_region0_spans[ent] = slice(imm_v, imm_v + nv)
+                imm_v, imm_t, imm_e = imm_v + nv, imm_t + len(sp.triangles_verts_idx), imm_e + len(sp.edges_verts_idx)
+                r0_surf = _concat_surface_primitives(r0_surf, sp)
+                r0_cv.append(np.arange(sh.v_start, sh.v_start + nv, dtype=np.int64))
+                r0_ct.append(np.arange(clean_t0[i], clean_t0[i] + len(sh.tris), dtype=np.int64))
+                r0_rp.append(sh.pos)
+
+        n_pv = len(contact_proxies.vertices_proxy_idx) if contact_proxies is not None else 0
+        if contact_proxies is not None:
+            r0_surf = _concat_surface_primitives(r0_surf, contact_proxies.surface)
+            r0_cv.append(np.arange(self._n_fem_surface_verts, self._n_fem_surface_verts + n_pv, dtype=np.int64))
+            r0_ct.append(np.arange(t_cur, t_cur + len(contact_proxies.surface.triangles_verts_idx), dtype=np.int64))
+            r0_rp.append(contact_proxies.vertices_local_pos)
+
+        r0_part = np.concatenate(
+            (np.full(imm_v, FEM_PARTITION_IDX, gs.np_int), np.full(n_pv, PROXY_PARTITION_IDX, gs.np_int))
+        )
+        reg_tmpls = [
+            RegionSurfaceTemplate(
+                r0_surf,
+                r0_part,
+                clean_vert_indices=np.concatenate(r0_cv) if r0_cv else np.zeros(0, np.int64),
+                clean_tri_indices=np.concatenate(r0_ct) if r0_ct else np.zeros(0, np.int64),
+                rest_pos=np.concatenate(r0_rp, 0) if r0_rp else np.zeros((0, 3), gs.np_float),
+            )
+        ]
+        mut_ents, mut_topos = [], []
+        for i, (ent, sh, mut) in enumerate(zip(fem_entities, shells, is_mutable)):
+            if not mut:
+                continue
+            sp, nv, nt = per_shell[i], len(sh.pos), len(sh.tris)
+            mut_ents.append(ent)
+            with torch.inference_mode(False), torch.no_grad():
+                mut_topos.append(
+                    EntityTopology(
+                        nv,
+                        nt,
+                        torch.as_tensor(sp.triangles_verts_idx, dtype=gs.tc_int, device=gs.device),
+                        torch.as_tensor(sp.edges_verts_idx, dtype=gs.tc_int, device=gs.device),
+                        torch.as_tensor(sh.pos, dtype=gs.tc_float, device=gs.device),
+                        0,
+                        True,
+                    )
+                )
+            reg_tmpls.append(
+                RegionSurfaceTemplate(
+                    sp,
+                    np.full(nv, FEM_PARTITION_IDX, gs.np_int),
+                    shell_thickness=sh.thickness,
+                    contact_thickness=sh.contact_thickness,
+                    d_hat=self.options.d_hat,
+                    rho=sh.rho,
+                    bending=sh.bending,
+                    bending_E=sh.bending_E,
+                    element_idx=sh.element_idx,
+                    body_idx=i,
+                    tag=0 if self.options.enable_self_collision else (2 + i),
+                    clean_vert_indices=np.arange(sh.v_start, sh.v_start + nv, dtype=np.int64),
+                    clean_tri_indices=np.arange(clean_t0[i], clean_t0[i] + nt, dtype=np.int64),
+                    rest_pos=sh.pos,
+                )
+            )
+
+        links_st = self._rigid_solver.dyn_state.links if self._rigid_solver.is_active else None
+        pin_d = float(qd_to_torch(self._fem_system.nodes_info.constraint_pin_dist, copy=False).item())
+        self._region_registry = RegionRegistry(
+            self.n_envs_, imm_v, mut_ents, mut_topos, fixed_n_tris=imm_t, fixed_n_edges=imm_e
+        )
+        self._fem_cow_state = FEMTopoState.from_shells(
+            self._region_registry,
+            shells,
+            is_mutable,
+            substep_dt=dt,
+            gravity=self._fem_solver.fem_info.gravity,
+            constraint_pin_dist=pin_d,
+            links_state=links_st,
+        )
+        self._cow_contact_system = ContactTopoState(
+            self.n_envs_,
+            dt,
+            reg_tmpls,
+            mu,
+            res,
+            halfplanes_element_idx=hp_idx,
+            has_screw_paths=has_mov,
+            adhesion_element_pairs=element_pairs if has_adh else None,
+        )
+        self._fem_cow_handlers = FEMCowHandlers(
+            self._fem_cow_state,
+            fem_segment_config=self._fem_system.segment_config,
+            links_state=links_st,
+            is_combined_dynamic=True,
+        )
+        self._fem_cow_handlers.build(self._newton_stages)
+        self._cow_contact_bridge = CowContactBridge(
+            self._cow_contact_system,
+            self._contact_system.contact_state,
+            self._contact_system.screw_paths,
+            n_envs=self.n_envs_,
+            n_fem_verts_clean=self._n_fem_surface_verts,
+            r0_proxy_vert_start=imm_v,
+            n_proxy_verts=n_pv,
+            has_moving_proxies=has_mov,
+            has_halfplanes=len(hp_idx) > 0,
+            has_adhesion=has_adh,
+        )
+        self._cow_contact_bridge.build(self._newton_stages)
+
+    def _has_mutated_envs(self) -> bool:
+        return (
+            self._has_mutable_topology
+            and self._region_registry is not None
+            and bool(self._region_registry.env_is_mutated.any().item())
+        )
+
+    def _cow_forward_vertices(self) -> None:
+        if self._has_mutable_topology and self._cow_contact_bridge is not None:
+            kernel_cow_forward_vertices(self._dynamic, self._cow_contact_bridge)
+
+    def _sync_fem_render_visibility(
+        self, *, active_mask: torch.Tensor | None = None, use_precomputed: bool = False
+    ) -> None:
+        if not self._has_mutable_topology or self._region_registry is None or self._fem_solver.render_context is None:
+            return
+        with torch.inference_mode(False), torch.no_grad():
+            if not use_precomputed:
+                mut = self._region_registry.env_is_mutated
+                active_mask = (~mut).to(dtype=gs.tc_bool, device=gs.device) if bool(mut.any().item()) else None
+            for entity in self._fem_solver.entities:
+                self._fem_solver.render_context.set_entity_envs_active(entity, active_mask)
+
+    def _sync_fem_skip_post_coupling(
+        self, *, mutated_mask: torch.Tensor | None = None, use_precomputed: bool = False
+    ) -> None:
+        if not self._has_mutable_topology or self._region_registry is None:
+            return
+        self._absorb_external_geometry_mask()
+        if not use_precomputed:
+            with torch.inference_mode(False), torch.no_grad():
+                mut = self._region_registry.env_is_mutated
+                mutated_mask = mut.to(dtype=gs.tc_bool, device=gs.device) if bool(mut.any().item()) else None
+        self._fem_solver.set_envs_skip_post_coupling(mutated_mask)
+        if self._fem_geom_tracker is not None:
+            self._fem_geom_tracker.pull()
+
+    def _ipc_render_context(self):
+        from .render_context import IPCScopedRenderContext
+
+        return self.render_context if isinstance(self.render_context, IPCScopedRenderContext) else None
+
+    def _sync_pending_geometry_before_commit(self) -> None:
+        assert self._pending_geometry_mask is not None and self._envs_is_started is not None
+        self._absorb_external_geometry_mask()
+        unstarted = self._pending_geometry_mask & (~self._envs_is_started)
+        if self._has_mutated_envs():
+            assert self._region_registry is not None
+            unstarted = unstarted & (~self._region_registry.env_is_mutated.to(dtype=torch.bool, device=gs.device))
+        if bool(unstarted.any().item()):
+            self._forward_vertices(unstarted)
+
+    def _clear_consumed_precommit_geometry(self, keep_pending_mask: torch.Tensor | None) -> None:
+        if keep_pending_mask is not None:
+            assert self._pending_geometry_mask is not None
+            with torch.inference_mode(False), torch.no_grad():
+                self._pending_geometry_mask.logical_and_(keep_pending_mask)
+
+    def _publish_topology_state(
+        self,
+        *,
+        mutated_mask: torch.Tensor | None = None,
+        active_mask: torch.Tensor | None = None,
+        use_precomputed_masks: bool = False,
+        use_staged_render: bool = False,
+    ) -> None:
+        self._sync_fem_skip_post_coupling(mutated_mask=mutated_mask, use_precomputed=use_precomputed_masks)
+        self._sync_fem_render_visibility(active_mask=active_mask, use_precomputed=use_precomputed_masks)
+        rc = self._ipc_render_context()
+        if rc is not None:
+            rc.commit_staged_meshes() if use_staged_render else rc.notify_topology_changed()
+        self._cow_forward_vertices()
+
     def _consume_trackers(self) -> None:
+        self._unabsorbed_geom_records.clear()
         if self._rigid_geom_tracker is not None:
             self._rigid_geom_tracker.pull()
         if self._fem_geom_tracker is not None:
             self._fem_geom_tracker.pull()
 
-    def _pull_external_geometry_mask(self) -> torch.Tensor | None:
-        mask: torch.Tensor | None = None
-        all_envs = False
+    def _absorb_external_geometry_mask(self) -> None:
+        assert self._pending_geometry_mask is not None
         for tracker in (self._rigid_geom_tracker, self._fem_geom_tracker):
             if tracker is None:
                 continue
             record = tracker.pull()
-            if record is None or StateChange.GEOMETRY not in record.changes:
-                continue
-            if record.envs is None:
-                all_envs = True
-            elif not all_envs:
-                mask = record.envs.clone() if mask is None else (mask | record.envs)
-        if all_envs:
-            return torch.ones((self.n_envs_,), dtype=torch.bool, device=gs.device)
-        return mask
+            if record is not None and StateChange.GEOMETRY in record.changes:
+                self._unabsorbed_geom_records.append(record)
+        with torch.inference_mode(False), torch.no_grad():
+            while self._unabsorbed_geom_records:
+                envs = self._unabsorbed_geom_records[-1].envs
+                if envs is None:
+                    self._pending_geometry_mask.fill_(True)
+                else:
+                    self._pending_geometry_mask.logical_or_(envs)
+                self._unabsorbed_geom_records.pop()
 
     def _forward_vertices(self, envs_mask: torch.Tensor) -> None:
         assert self._kinematic_map_handlers is not None
+        if self._rigid_solver.is_active:
+            self._rigid_solver.changelog.refresh(self._rigid_solver.dyn_state.links.pos)
         kernel_forward_vertices(envs_mask, self._kinematic_map_handlers)
 
-    def find_intersections(self) -> np.ndarray:
-        """Return `(env, edge, triangle)` triplets where a contact edge intersects a triangle."""
+    def find_intersections(self) -> torch.Tensor:
+        """Return `(env, edge, triangle)` triplets on `gs.device` where a contact edge intersects a triangle."""
         assert self._contact_system is not None
         cs = self._contact_system
         bp = cs.broad_phase
@@ -687,28 +1334,40 @@ class IPCCoupler(Coupler[IPCCouplerOptions]):
         n_intersections = 0
         while not is_complete:
             query_tree_config, query_groups_tree_config = bp.take_query_configs()
-            kernel_check_intersections(cs.dynamic, intersections, cs, query_tree_config, query_groups_tree_config)
-            n_groups_hits, n_hits = (int(qd_to_numpy(hits.n_hits)) for hits in (bp.groups_hits, bp.hits))
-            n_truncated = sum(int(qd_to_numpy(hits.n_truncated)) for hits in (bp.groups_hits, bp.hits))
+            kernel_check_intersections(self._dynamic, intersections, cs, query_tree_config, query_groups_tree_config)
+            with torch.inference_mode(False), torch.no_grad():
+                n_groups_hits, n_hits = (
+                    int(qd_to_torch(h.n_hits, copy=False).item()) for h in (bp.groups_hits, bp.hits)
+                )
+                n_truncated = sum(int(qd_to_torch(h.n_truncated, copy=False).item()) for h in (bp.groups_hits, bp.hits))
+                n_intersections = int(qd_to_torch(intersections.n_hits, copy=False).item())
             is_complete = not bp.grow(n_groups_hits, n_hits, n_sub_pt=0, n_sub_ee=0, n_truncated=n_truncated)
-            n_intersections = int(qd_to_numpy(intersections.n_hits))
             capacity = intersections.hits_idx.shape[0]
             if n_intersections > capacity:
                 is_complete = False
                 cs.retire(intersections)
                 intersections = DOPBVHHits(sizes={DOP_HITS: cs.grown_capacity(n_intersections, capacity)})
-        triplets = qd_to_numpy(intersections.hits_idx, copy=True)[:n_intersections]
+        with torch.inference_mode(False), torch.no_grad():
+            triplets = qd_to_torch(intersections.hits_idx, copy=False)[:n_intersections].clone()
         cs.retire(intersections)
         return triplets
 
     def _check_intersections(self) -> None:
         intersections = self.find_intersections()
         if len(intersections) > 0:
-            i_b, i_e, i_t = (int(v) for v in intersections[0])
+            i_b, i_e, i_t = (int(v) for v in intersections[0].tolist())
             gs.raise_exception(
                 f"IPCCoupler detected {len(intersections)} edge-triangle intersection(s) before stepping "
                 f"(first in env {i_b}: contact edge {i_e} intersects contact triangle {i_t})."
             )
+        if self._has_mutated_envs() and self._cow_contact_system is not None:
+            cow_hits = self._cow_contact_system.find_intersections_mutated()
+            if len(cow_hits) > 0:
+                i_b, r_e, i_e, r_t, i_t = (int(v) for v in cow_hits[0].tolist())
+                gs.raise_exception(
+                    f"IPCCoupler detected {len(cow_hits)} mutated-env edge-triangle intersection(s) before stepping "
+                    f"(first in env {i_b}: region {r_e} edge {i_e} intersects region {r_t} triangle {i_t})."
+                )
 
     def _ensure_rows_capacity(self) -> None:
         assert (
@@ -717,8 +1376,9 @@ class IPCCoupler(Coupler[IPCCouplerOptions]):
             and self._newton_stages is not None
             and self._contact_system is not None
         )
-        n_rows_needed = int(qd_to_numpy(self._newton_state.loops.n_rows_needed))
-        n_triplets_needed = int(qd_to_numpy(self._newton_state.loops.n_triplets_needed))
+        with torch.inference_mode(False), torch.no_grad():
+            n_rows_needed = int(qd_to_torch(self._newton_state.loops.n_rows_needed, copy=False).item())
+            n_triplets_needed = int(qd_to_torch(self._newton_state.loops.n_triplets_needed, copy=False).item())
         self._newton_rows = grow_newton_rows(
             n_rows_needed,
             n_triplets_needed,
@@ -728,25 +1388,37 @@ class IPCCoupler(Coupler[IPCCouplerOptions]):
             self._newton_rows_retired,
         )
         self._contact_system.grow_blocks()
+        if self._cow_contact_system is not None:
+            self._cow_contact_system.ensure_proxy_blocks_capacity()
         kernel_clear_newton_status(int(NEWTON_STATUS.ROWS_OVERFLOW), self._newton_state.loops)
 
     def _search_with_growth(self, *, is_swept: bool) -> int:
         assert self._newton_state is not None and self._contact_system is not None
         status_tensor = self._newton_state.loops.status
+        any_mutated = self._has_mutated_envs()
+        if is_swept and any_mutated and self._cow_contact_bridge is not None:
+            kernel_cow_sync_proxy_sweeps(self._dynamic, self._cow_contact_bridge)
         while True:
             query_tree_config, query_groups_tree_config = self._contact_system.broad_phase.take_query_configs()
             kernel_contact_search(
-                self._contact_system.dynamic,
+                self._dynamic,
                 status_tensor,
                 self._contact_system,
                 query_tree_config,
                 query_groups_tree_config,
                 is_swept,
             )
-            status = int(qd_to_numpy(status_tensor))
+            if any_mutated and self._cow_contact_system is not None:
+                kernel_cow_contact_search(
+                    self._cow_contact_system.dynamic, status_tensor, self._cow_contact_system, is_swept
+                )
+            with torch.inference_mode(False), torch.no_grad():
+                status = int(qd_to_torch(status_tensor, copy=False).item())
             if (status & (NEWTON_STATUS.SEARCH_OVERFLOW | NEWTON_STATUS.TRUNCATED)) == 0:
                 return status
             self._contact_system.grow_search()
+            if any_mutated and self._cow_contact_system is not None:
+                self._cow_contact_system.grow_search()
             kernel_clear_newton_status(
                 int(NEWTON_STATUS.SEARCH_OVERFLOW | NEWTON_STATUS.TRUNCATED), self._newton_state.loops
             )
@@ -755,15 +1427,21 @@ class IPCCoupler(Coupler[IPCCouplerOptions]):
         if not self._is_active:
             return
         assert self._envs_is_started is not None and self._pending_geometry_mask is not None
-        pulled_mask = self._pull_external_geometry_mask()
-        if pulled_mask is not None:
-            self._pending_geometry_mask |= pulled_mask
-        if self._pending_geometry_mask.any():
-            if (self._pending_geometry_mask & self._envs_is_started).any():
+        self._absorb_external_geometry_mask()
+        if bool(self._pending_geometry_mask.any().item()):
+            if bool((self._pending_geometry_mask & self._envs_is_started).any().item()):
                 gs.raise_exception(
                     "IPCCoupler prohibits external position/geometry changes after stepping has started. "
                     "Drive bodies via forces or control targets, or call scene.reset() first."
                 )
+            if self._has_mutated_envs():
+                assert self._region_registry is not None
+                mut_mask = self._region_registry.env_is_mutated.to(dtype=torch.bool, device=gs.device)
+                if bool((self._pending_geometry_mask & mut_mask).any().item()):
+                    gs.raise_exception(
+                        "IPCCoupler prohibits external geometry setters on environments with mutated topology. "
+                        "Use coupler.topo or call scene.reset() first."
+                    )
             self._forward_vertices(self._pending_geometry_mask)
             self._check_intersections()
             self._pending_geometry_mask.zero_()
@@ -781,27 +1459,31 @@ class IPCCoupler(Coupler[IPCCouplerOptions]):
             and self._newton_rows is not None
             and self._errno_data is not None
         )
-        errno = self._errno_data.errno
-        loops = self._newton_state.loops
-        stages = self._newton_stages
+        errno, loops, stages = self._errno_data.errno, self._newton_state.loops, self._newton_stages
 
         # 1. Free prediction, contact surface publishing, and start-of-substep unswept contact search
         kernel_predict(loops, self._predict_handlers, self._kinematic_map_handlers)
+        any_mutated = self._has_mutated_envs()
+        if any_mutated and self._fem_cow_handlers is not None and self._cow_contact_bridge is not None:
+            kernel_cow_predict_and_forward(self._dynamic, self._fem_cow_handlers, self._cow_contact_bridge)
         self._search_with_growth(is_swept=False)
         self._contact_system.ensure_lagged_capacity()
+        if self._cow_contact_system is not None:
+            self._cow_contact_system.ensure_lagged_capacity()
 
         # 2. Initialize Newton solve state and starting per-env energies
         kernel_init_newton_solve(
             self._newton_rows,
             self._newton_state,
-            self._contact_system.dynamic,
+            self._dynamic,
             stages.dofs,
             stages.sorted_assembles,
             stages.energies,
             stages.terms,
             errno,
         )
-        status = int(qd_to_numpy(loops.status))
+        with torch.inference_mode(False), torch.no_grad():
+            status = int(qd_to_torch(loops.status, copy=False).item())
         if status & NEWTON_STATUS.ROWS_OVERFLOW:
             self._ensure_rows_capacity()
 
@@ -810,7 +1492,7 @@ class IPCCoupler(Coupler[IPCCouplerOptions]):
             kernel_compute_newton_direction(
                 self._newton_rows,
                 self._newton_state,
-                self._contact_system.dynamic,
+                self._dynamic,
                 stages.dofs,
                 stages.assembles,
                 stages.sorted_assembles,
@@ -825,7 +1507,7 @@ class IPCCoupler(Coupler[IPCCouplerOptions]):
             kernel_line_search(
                 self._newton_rows,
                 self._newton_state,
-                self._contact_system.dynamic,
+                self._dynamic,
                 stages.dofs,
                 stages.sorted_assembles,
                 stages.energies,
@@ -833,20 +1515,30 @@ class IPCCoupler(Coupler[IPCCouplerOptions]):
                 stages.line_search,
                 errno,
             )
-            status = int(qd_to_numpy(loops.status))
-            # A finished solve assembles nothing more, so the lists its last swept search found need no rows
+            with torch.inference_mode(False), torch.no_grad():
+                status = int(qd_to_torch(loops.status, copy=False).item())
             if status & NEWTON_STATUS.RUNNING and status & NEWTON_STATUS.ROWS_OVERFLOW:
                 self._ensure_rows_capacity()
 
         # 4. Commit solved substep state
-        kernel_commit_newton_solve(
-            self._newton_state, self._contact_system.dynamic, stages.dofs, stages.state_evolutions, errno
-        )
+        kernel_commit_newton_solve(self._newton_state, self._dynamic, stages.dofs, stages.state_evolutions, errno)
         if self._contact_model.has_adhesion:
             while self._contact_model.grow():
-                kernel_evolve_contact(
-                    self._contact_system.dynamic, self._newton_state.envs, self._contact_system, errno
+                kernel_evolve_contact(self._dynamic, self._newton_state.envs, self._contact_system, errno)
+        if (
+            any_mutated
+            and self._cow_contact_system is not None
+            and self._cow_contact_system.contact_config.has_adhesion
+            and self._cow_contact_system.adhesion_state is not None
+        ):
+            while self._cow_contact_system.adhesion_state.grow():
+                kernel_cow_evolve(
+                    self._cow_contact_system.dynamic, self._newton_state.envs, errno, self._cow_contact_system
                 )
+        if any_mutated:
+            rc = self._ipc_render_context()
+            if rc is not None:
+                rc.refresh_positions()
         if status & NEWTON_STATUS.FAILED_ITERATIONS:
             gs.logger.debug("IPCCoupler Newton solve reached max_iterations without full convergence.")
 
@@ -854,9 +1546,7 @@ class IPCCoupler(Coupler[IPCCouplerOptions]):
         if not self._is_active:
             return
         assert self._envs_is_started is not None and self._pending_geometry_mask is not None
-        pulled_mask = self._pull_external_geometry_mask()
-        if pulled_mask is not None:
-            self._pending_geometry_mask |= pulled_mask
+        self._absorb_external_geometry_mask()
         reset_mask = indices_to_mask(envs_idx)
         assign_indexed_tensor(self._envs_is_started, reset_mask, False)
         assign_indexed_tensor(self._pending_geometry_mask, reset_mask, False)
@@ -865,12 +1555,29 @@ class IPCCoupler(Coupler[IPCCouplerOptions]):
         self._forward_vertices(sync_mask)
         if self._contact_model.has_adhesion:
             self._contact_model.clear_envs(sync_mask)
+        if (
+            self._has_mutable_topology
+            and self._fem_cow_state is not None
+            and self._cow_contact_system is not None
+            and self._region_registry is not None
+        ):
+            with torch.inference_mode(False), torch.no_grad():
+                reset_envs = torch.nonzero(sync_mask, as_tuple=False).reshape(-1)
+            if int(reset_envs.numel()) > 0:
+                self._fem_cow_state.reset_envs(reset_envs)
+                self._cow_contact_system.reset_envs(reset_envs)
+                self._region_registry.reset_envs(reset_envs)
+            self._publish_topology_state()
 
     def destroy(self) -> None:
         super().destroy()
         if not self._is_active or self._is_dynamic_destroyed:
             return
         self._is_dynamic_destroyed = True
+        if self._fem_cow_state is not None:
+            self._fem_cow_state.destroy()
+        if self._cow_contact_system is not None:
+            self._cow_contact_system.destroy()
         if self._contact_system is not None:
             self._contact_system.destroy()
         if self._newton_rows is not None:
@@ -896,3 +1603,7 @@ class IPCCoupler(Coupler[IPCCouplerOptions]):
             yield from self._rigid_contact_proxy_system.iter_fixed_data()
         if self._contact_system is not None:
             yield from self._contact_system.iter_fixed_data()
+        if self._region_registry is not None:
+            yield from iter_data(self._region_registry, "envs_state")
+        if self._cow_contact_system is not None:
+            yield from self._cow_contact_system.iter_fixed_data()
