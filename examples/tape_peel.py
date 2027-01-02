@@ -106,6 +106,7 @@ def main():
             pos=(0.0, 0.0, TABLE_HEIGHT + THICKNESS + 0.5 * D_HAT),
         ),
         material=IPCCloth(
+            model="baraff_witkin",
             E=50e6,
             shear_modulus=50e6 / (2.0 * 1.45),
             rho=1300.0,

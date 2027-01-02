@@ -7,6 +7,8 @@ import numpy as np
 import quadrants as qd
 
 import genesis as gs
+from genesis.engine.solvers.fem_solver import FEMState
+from genesis.utils.data import ConfigItem, Data, DataItem, DataKind, Size, field, iter_data
 from gs_ipc.materials import (
     func_baraff_witkin_energy,
     func_baraff_witkin_gradient_hessian,
@@ -19,6 +21,8 @@ from gs_ipc.materials import (
     func_stable_neohookean_energy,
     func_stable_neohookean_hessian_frame,
     func_stable_neohookean_pk1,
+    func_stvk_shell_energy,
+    func_stvk_shell_gradient_hessian,
     func_tet_deformation_gradient,
     func_triangle_deformation_gradient,
     func_triangle_gradient_hessian,
@@ -31,19 +35,18 @@ from gs_ipc.numerics.newton_rows import (
     func_add_vec3,
     func_write_static_block,
 )
-from genesis.engine.solvers.fem_solver import FEMState
-from genesis.utils.data import ConfigItem, Data, DataItem, DataKind, Size, field, iter_data
 
 from .fem_system import FEMNodesInfo, FEMNodesState, FEMShellRest, FEMTetRest
 
 MEMBRANE_TRIANGLES = Size("membrane_triangles")
+STVK_MEMBRANE_TRIANGLES = Size("stvk_membrane_triangles")
 QUADRATIC_HINGES = Size("quadratic_hinges")
 DIHEDRAL_HINGES = Size("dihedral_hinges")
 TETRAHEDRA = Size("tetrahedra")
 
 
 class MembraneTrianglesInfo(Data, kind=DataKind.CONSTANT, shape=(MEMBRANE_TRIANGLES,)):
-    """Rest geometry and membrane material parameters of shell triangles."""
+    """Rest geometry and Baraff-Witkin membrane material parameters of shell triangles."""
 
     verts_idx: qd.Tensor = field((int, 3))
     rest_inv: qd.Tensor = field((float, (2, 2)))
@@ -51,6 +54,17 @@ class MembraneTrianglesInfo(Data, kind=DataKind.CONSTANT, shape=(MEMBRANE_TRIANG
     stretch_stiffness: qd.Tensor = field(float)
     shear_stiffness: qd.Tensor = field(float)
     strain_limit_multiplier: qd.Tensor = field(float)
+
+
+class StVKTrianglesInfo(Data, kind=DataKind.CONSTANT, shape=(STVK_MEMBRANE_TRIANGLES,)):
+    """Rest geometry and plane-stress StVK membrane material parameters of shell triangles."""
+
+    verts_idx: qd.Tensor = field((int, 3))
+    rest_inv: qd.Tensor = field((float, (2, 2)))
+    volume: qd.Tensor = field(float)
+    mu: qd.Tensor = field(float)
+    lam: qd.Tensor = field(float)
+    strain_limit_stiffness: qd.Tensor = field(float)
 
 
 class QuadraticHingesInfo(Data, kind=DataKind.CONSTANT, shape=(QUADRATIC_HINGES,)):
@@ -227,21 +241,21 @@ class BaraffWitkinMembrane:
         self._fem_state = fem_state
         self._nodes_state = nodes_state
         self._nodes_info = nodes_info
-        self.triangles_info = MembraneTrianglesInfo(sizes={MEMBRANE_TRIANGLES: len(rest.triangles_verts_idx)})
+        self.triangles_info = MembraneTrianglesInfo(sizes={MEMBRANE_TRIANGLES: len(rest.bw_triangles_verts_idx)})
         _upload(
             [
-                (self.triangles_info.verts_idx, rest.triangles_verts_idx),
-                (self.triangles_info.rest_inv, rest.triangles_rest_inv),
-                (self.triangles_info.volume, rest.triangles_volume),
-                (self.triangles_info.stretch_stiffness, rest.triangles_stretch_stiffness),
-                (self.triangles_info.shear_stiffness, rest.triangles_shear_stiffness),
-                (self.triangles_info.strain_limit_multiplier, rest.triangles_strain_limit_multiplier),
+                (self.triangles_info.verts_idx, rest.bw_triangles_verts_idx),
+                (self.triangles_info.rest_inv, rest.bw_triangles_rest_inv),
+                (self.triangles_info.volume, rest.bw_triangles_volume),
+                (self.triangles_info.stretch_stiffness, rest.bw_triangles_stretch_stiffness),
+                (self.triangles_info.shear_stiffness, rest.bw_triangles_shear_stiffness),
+                (self.triangles_info.strain_limit_multiplier, rest.bw_triangles_strain_limit_multiplier),
             ]
         )
 
     def build(self, stages: NewtonStages, rest: FEMShellRest) -> None:
         """Register the membrane assembly and energy into the Newton stages."""
-        block_pairs = _stencil_static_blocks(rest.triangles_verts_idx)
+        block_pairs = _stencil_static_blocks(rest.bw_triangles_verts_idx)
         stages.assembles.add(self, self._segment_config.segment_idx, block_pairs)
         stages.energies.add(self)
 
@@ -326,6 +340,125 @@ class BaraffWitkinMembrane:
                         self.triangles_info.stretch_stiffness[i_t],
                         self.triangles_info.shear_stiffness[i_t],
                         self.triangles_info.strain_limit_multiplier[i_t],
+                    )
+            func_add_by_key(i_b_key, energy, energies)
+
+
+@qd.data_oriented
+class StVKMembrane:
+    """Plane-stress St. Venant-Kirchhoff (StVK) membrane energy of the shell triangles."""
+
+    def __init__(
+        self,
+        segment_config: DofSegmentConfig,
+        rest: FEMShellRest,
+        fem_state: FEMState,
+        nodes_state: FEMNodesState,
+        nodes_info: FEMNodesInfo,
+    ) -> None:
+        self._segment_config = segment_config
+        self._fem_state = fem_state
+        self._nodes_state = nodes_state
+        self._nodes_info = nodes_info
+        self.triangles_info = StVKTrianglesInfo(sizes={STVK_MEMBRANE_TRIANGLES: len(rest.stvk_triangles_verts_idx)})
+        _upload(
+            [
+                (self.triangles_info.verts_idx, rest.stvk_triangles_verts_idx),
+                (self.triangles_info.rest_inv, rest.stvk_triangles_rest_inv),
+                (self.triangles_info.volume, rest.stvk_triangles_volume),
+                (self.triangles_info.mu, rest.stvk_triangles_mu),
+                (self.triangles_info.lam, rest.stvk_triangles_lam),
+                (self.triangles_info.strain_limit_stiffness, rest.stvk_triangles_strain_limit_stiffness),
+            ]
+        )
+
+    def build(self, stages: NewtonStages, rest: FEMShellRest) -> None:
+        """Register the StVK membrane assembly and energy into the Newton stages."""
+        block_pairs = _stencil_static_blocks(rest.stvk_triangles_verts_idx)
+        stages.assembles.add(self, self._segment_config.segment_idx, block_pairs)
+        stages.energies.add(self)
+
+    def iter_fixed_data(self) -> Iterator[DataItem | ConfigItem]:
+        """Yield fixed-size Data structs owned by the term (freed by Simulator.destroy)."""
+        yield from iter_data(self, "triangles_info")
+
+    @qd.func
+    def func_count_positions(self) -> int:
+        """Return the number of static positions of the membrane triangles per environment (6 per triangle)."""
+        TRIANGLE_PAIRS = qd.static(6)
+        return TRIANGLE_PAIRS * self.triangles_info.verts_idx.shape[0]
+
+    @qd.func(requires_top_level=True)
+    def func_assemble(
+        self, position_start: int, newton_rows: NewtonRowsState, static_bin: NewtonStaticBin, envs: NewtonEnvsState
+    ):
+        """Assemble plane-stress StVK membrane gradients and PSD Hessians."""
+        TRIANGLE_PAIRS = qd.static(6)
+        n_triangles = self.triangles_info.verts_idx.shape[0]
+        n_envs = self._fem_state.vertices.pos.shape[1]
+        for i_t, i_b in qd.ndrange(n_triangles, n_envs):
+            dt = self._nodes_info.substep_dt[None]
+            dof_start = newton_rows.segments_start[qd.static(self._segment_config.segment_idx)]
+            verts_idx = self.triangles_info.verts_idx[i_t]
+            i_v1, i_v2, i_v3 = verts_idx[0], verts_idx[1], verts_idx[2]
+            rest_inv = self.triangles_info.rest_inv[i_t]
+            F = func_triangle_deformation_gradient(
+                self._fem_state.vertices.pos_next[i_v1, i_b],
+                self._fem_state.vertices.pos_next[i_v2, i_b],
+                self._fem_state.vertices.pos_next[i_v3, i_b],
+                rest_inv,
+            )
+            gradient_F, hessian_F = func_stvk_shell_gradient_hessian(
+                F,
+                self.triangles_info.mu[i_t],
+                self.triangles_info.lam[i_t],
+                self.triangles_info.strain_limit_stiffness[i_t],
+            )
+            gradient, hessian = func_triangle_gradient_hessian(rest_inv, gradient_F, hessian_F)
+            scale = dt * dt * self.triangles_info.volume[i_t]
+            func_add_fem_stencil_terms(
+                i_b,
+                position_start + TRIANGLE_PAIRS * i_t,
+                dof_start,
+                verts_idx,
+                scale * gradient,
+                scale * hessian,
+                newton_rows,
+                static_bin,
+                self._nodes_state,
+            )
+
+    @qd.func(requires_top_level=True)
+    def func_eval_energy(self, energies: qd.Tensor, envs_mask: qd.Tensor, dynamic: qd.RuntimeTyped):
+        """Accumulate per-environment plane-stress StVK membrane energies into `energies`."""
+        BLOCK_DIM = qd.static(256)
+        n_triangles = self.triangles_info.verts_idx.shape[0]
+        n_envs = self._fem_state.vertices.pos.shape[1]
+        n_total = n_envs * n_triangles
+        qd.loop_config(block_dim=BLOCK_DIM)
+        for i_blk, tid in qd.ndrange((n_total + BLOCK_DIM - 1) // BLOCK_DIM, BLOCK_DIM):
+            i_th = i_blk * BLOCK_DIM + tid
+            i_b_key = gs.qd_int(-1)
+            energy = gs.qd_float(0.0)
+            if i_th < n_total:
+                i_b = i_th // n_triangles
+                i_t = i_th % n_triangles
+                if envs_mask[i_b]:
+                    dt = self._nodes_info.substep_dt[None]
+                    i_b_key = i_b
+                    verts_idx = self.triangles_info.verts_idx[i_t]
+                    i_v1, i_v2, i_v3 = verts_idx[0], verts_idx[1], verts_idx[2]
+                    F = func_triangle_deformation_gradient(
+                        self._fem_state.vertices.pos_next[i_v1, i_b],
+                        self._fem_state.vertices.pos_next[i_v2, i_b],
+                        self._fem_state.vertices.pos_next[i_v3, i_b],
+                        self.triangles_info.rest_inv[i_t],
+                    )
+                    energy = (dt * dt * self.triangles_info.volume[i_t]) * func_stvk_shell_energy(
+                        F,
+                        self.triangles_info.mu[i_t],
+                        self.triangles_info.lam[i_t],
+                        self.triangles_info.strain_limit_stiffness[i_t],
                     )
             func_add_by_key(i_b_key, energy, energies)
 

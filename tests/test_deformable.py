@@ -115,8 +115,17 @@ def test_cloth_corner_drag(n_envs, show_viewer, unit_cloth_grid):
 
 
 @pytest.mark.parametrize("n_envs", [0, 2])
-@pytest.mark.parametrize("E, strain_limit_multiplier", [(1e4, 0.0), (5e4, 0.0), (1e4, 10.0)])
-def test_cloth_uniform_biaxial_stretching(E, strain_limit_multiplier, n_envs, show_viewer, unit_cloth_grid):
+@pytest.mark.parametrize(
+    "model, E, strain_limit_multiplier",
+    [
+        ("stvk", 1e4, 0.0),
+        ("stvk", 5e4, 0.0),
+        ("stvk", 1e4, 10.0),
+        ("baraff_witkin", 1e4, 0.0),
+        ("baraff_witkin", 1e4, 10.0),
+    ],
+)
+def test_cloth_uniform_biaxial_stretching(model, E, strain_limit_multiplier, n_envs, show_viewer, unit_cloth_grid):
     DT = 0.01
     CLOTH_HALF = 0.25
     CLOTH_SIDE = 2.0 * CLOTH_HALF
@@ -124,6 +133,7 @@ def test_cloth_uniform_biaxial_stretching(E, strain_limit_multiplier, n_envs, sh
     GAP = 0.004
     THICKNESS = 0.001
     STRETCH_RATIO = 1.08
+    NU = 0.3
 
     scene = gs.Scene(
         sim_options=gs.options.SimOptions(
@@ -140,18 +150,21 @@ def test_cloth_uniform_biaxial_stretching(E, strain_limit_multiplier, n_envs, sh
         ),
         show_viewer=show_viewer,
     )
+    cloth_kwargs = dict(nu=NU) if model == "stvk" else {}
     cloth = scene.add_entity(
         morph=gs.morphs.Mesh(
             file=unit_cloth_grid,
             scale=CLOTH_SIDE,
         ),
         material=IPCCloth(
+            model=model,
             E=E,
             rho=200.0,
             friction_mu=0.9,
             thickness=THICKNESS,
             strain_limit_multiplier=strain_limit_multiplier,
             bending=None,
+            **cloth_kwargs,
         ),
     )
 
@@ -213,15 +226,25 @@ def test_cloth_uniform_biaxial_stretching(E, strain_limit_multiplier, n_envs, sh
     assert_allclose(grid[..., 0], grid.flip(-2)[..., 0], atol=5e-3)
     assert_allclose(grid[..., 1], -grid.flip(-2)[..., 1], atol=5e-3)
 
-    # Compute the effective biaxial stretch from the actual outer-edge span and compare to the analytical Baraff-Witkin
-    # membrane tension: F_edge = (2 * h * L) * E * (eps + 1.5 * c_sl * eps^2), shared across 4 boxes per edge.
-    actual_stretch = (cloth_positions_f[..., 0].amax(dim=-1) - cloth_positions_f[..., 0].amin(dim=-1)).mean() / (
+    # Compare the corner-grip force to the analytical uniform-traction stress evaluated at the mean edge stretch
+    # (lower bound by convexity of strain energy) and peak corner stretch (upper bound).
+    corner_stretch = (cloth_positions_f[..., 0].amax(dim=-1) - cloth_positions_f[..., 0].amin(dim=-1)).mean() / (
         CLOTH_SIDE
     )
-    assert actual_stretch > 1.03
+    mean_stretch = (grid[..., -1, :, 0] - grid[..., 0, :, 0]).abs().mean() / CLOTH_SIDE
+    assert corner_stretch > 1.03
 
-    eps = actual_stretch - 1.0
-    expected_force_per_box = (2.0 * THICKNESS * CLOTH_SIDE) * E * (eps + 1.5 * strain_limit_multiplier * eps**2) / 4.0
+    expected_forces = []
+    for stretch in (mean_stretch, corner_stretch):
+        eps = stretch - 1.0
+        if model == "stvk":
+            mu = E / (2.0 * (1.0 + NU))
+            lam = E * NU / (1.0 - NU * NU)
+            stress = (mu + lam) * stretch * (stretch**2 - 1.0) + 3.0 * (strain_limit_multiplier * mu) * eps**2
+        else:
+            stress = E * (eps + 1.5 * strain_limit_multiplier * eps**2)
+        expected_forces.append((2.0 * THICKNESS * CLOTH_SIDE) * stress / 4.0)
+    expected_mean, expected_corner = expected_forces
 
     # Sum opposing corner forces along x and y across the 4 boxes on each side of the sheet
     applied_forces = qd_to_torch(scene.rigid_solver.dyn_state.dofs.qf_applied, None, transpose=True)
@@ -234,9 +257,93 @@ def test_cloth_uniform_biaxial_stretching(E, strain_limit_multiplier, n_envs, sh
     mean_force_x = torch.stack(forces_x).mean()
     mean_force_y = torch.stack(forces_y).mean()
 
-    # Corner-grip stress concentration differs slightly from uniform edge traction; verify isotropy and order/scale.
     assert_allclose(mean_force_x, mean_force_y, rtol=0.05)
-    assert_allclose(mean_force_x, expected_force_per_box, rtol=0.35)
+    assert expected_mean < mean_force_x < expected_corner
+    if strain_limit_multiplier == 0.0:
+        assert_allclose(mean_force_x, expected_mean, rtol=0.25)
+    assert len(scene.sim.coupler.find_intersections()) == 0
+
+
+def test_cloth_uniaxial_poisson_contraction(show_viewer, asset_tmp_path):
+    DT = 0.01
+    LENGTH = 0.8
+    WIDTH = 0.2
+    N_CELLS_X = 16
+    N_CELLS_Y = 4
+    STRAIN = 0.05
+    N_STEPS = 40
+
+    strip_path = str(asset_tmp_path / "ipc_poisson_strip_16x4.obj")
+    create_grid(size=(LENGTH, WIDTH), n_cells=(N_CELLS_X, N_CELLS_Y)).export(strip_path)
+
+    scene = gs.Scene(
+        sim_options=gs.options.SimOptions(
+            dt=DT,
+            gravity=(0.0, 0.0, 0.0),
+        ),
+        coupler_options=IPCCouplerOptions(
+            kappa=1e4,
+        ),
+        viewer_options=gs.options.ViewerOptions(
+            camera_pos=(0.0, -1.2, 1.0),
+            camera_lookat=(0.0, 0.45, 0.0),
+        ),
+        show_viewer=show_viewer,
+    )
+    cases = (
+        ("stvk", 0.0),
+        ("stvk", 0.3),
+        ("stvk", 0.49),
+        ("baraff_witkin", None),
+    )
+    strips = []
+    for i_case, (model, nu) in enumerate(cases):
+        mat_kwargs = dict(nu=nu) if model == "stvk" else {}
+        strips.append(
+            scene.add_entity(
+                morph=gs.morphs.Mesh(
+                    pos=(0.0, 0.3 * i_case, 0.0),
+                    file=strip_path,
+                ),
+                material=IPCCloth(
+                    model=model,
+                    E=1e5,
+                    rho=200.0,
+                    thickness=0.001,
+                    strain_limit_multiplier=0.0,
+                    bending=None,
+                    **mat_kwargs,
+                ),
+            )
+        )
+    scene.build(n_envs=2)
+
+    # Stretch each strip along x by clamping only its two short ends and letting the mid-span contract freely in y
+    rest_x = strips[0].get_verts_pos()[0, :, 0]
+    left_idx = torch.where(rest_x < -0.5 * LENGTH + 1e-4)[0].tolist()
+    right_idx = torch.where(rest_x > 0.5 * LENGTH - 1e-4)[0].tolist()
+    mid_idx = torch.where(rest_x.abs() < 1e-4)[0].tolist()
+    clamped_idx = left_idx + right_idx
+    for strip in strips:
+        targets = strip.get_verts_pos()[..., clamped_idx, :].clone()
+        targets[..., : len(left_idx), 0] -= 0.5 * STRAIN * LENGTH
+        targets[..., len(left_idx) :, 0] += 0.5 * STRAIN * LENGTH
+        strip.set_vertex_constraints(
+            verts_idx_local=clamped_idx,
+            target_poss=targets,
+        )
+
+    for _ in range(N_STEPS):
+        scene.step()
+
+    # Exact plane-stress StVK transverse stretch under uniaxial stretch s1 = 1 + eps is sqrt(1 - nu * (s1^2 - 1));
+    # Baraff-Witkin is Poisson-free (transverse stretch = 1.0).
+    s1 = 1.0 + STRAIN
+    for strip, (model, nu) in zip(strips, cases):
+        mid_y = strip.get_verts_pos()[..., mid_idx, 1]
+        actual_s2 = (mid_y.amax(dim=-1) - mid_y.amin(dim=-1)) / WIDTH
+        expected_s2 = math.sqrt(1.0 - nu * (s1 * s1 - 1.0)) if model == "stvk" else 1.0
+        assert_allclose(actual_s2, expected_s2, atol=2e-3)
     assert len(scene.sim.coupler.find_intersections()) == 0
 
 
