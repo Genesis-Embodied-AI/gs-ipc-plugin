@@ -809,6 +809,18 @@ class ContactTopoState:
                 raise ValueError(f"Slot (region={r}, env={e}) is out of mutable region range.")
             if self._adh and (vt.n_new_verts > MAX_ADHESION_LOCAL_VERTS or vt.n_new_tris > MAX_ADHESION_LOCAL_TRIS):
                 raise ValueError(f"Slot ({r}, {e}) counts exceed adhesion key bit budget.")
+        if derived_shells is not None:
+            for (r, e), vt in transforms.items():
+                ds = derived_shells.get((r, e))
+                if ds is not None and not (
+                    isinstance(ds, cow_t.DerivedShellRegion)
+                    and ds.vertices_mass.shape[0] == vt.n_new_verts
+                    and ds.triangles_verts_idx.shape == vt.new_tris.shape
+                    and ds.triangles_verts_idx.device == vt.new_tris.device
+                    and ds.triangles_verts_idx.dtype == vt.new_tris.dtype
+                    and bool(torch.equal(ds.triangles_verts_idx, vt.new_tris))
+                ):
+                    raise ValueError(f"derived_shells[{(r, e)}] does not match ValidatedTransform.")
         touched = sorted({int(e) for _, e in transforms} | {int(e) for e in force_mutated_envs})
         mut_l = self.env_is_mutated.tolist()
         newly_mut = [e for e in touched if not mut_l[e]]
@@ -1111,7 +1123,8 @@ class ContactTopoState:
             grew = self._bvh.grow_after_query()
             nx = int(qd_to_torch(self._query_hits.n_hits, copy=False).item())
             if nx > self._query_hits.hits_idx.shape[0]:
-                for _, arr in iter_state_arrays(self._query_hits):
+                old_hits, self._query_hits = self._query_hits, None
+                for _, arr in iter_state_arrays(old_hits):
                     qd_destroy_data(arr)
                 cap = max(math.ceil(nx * cs.PAIR_GROW_FACTOR), 16)
                 self._query_hits = dbvh.RegionBVHHits(sizes={dbvh.REGION_HITS: cap})

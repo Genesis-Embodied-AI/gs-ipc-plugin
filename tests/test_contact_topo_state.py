@@ -434,7 +434,7 @@ def test_ccd_and_screw_path_parity():
             csys.destroy()
 
 
-def test_staged_and_live_et_intersections():
+def test_staged_and_live_et_intersections(monkeypatch):
     r0, _, rp0, _ = _make_surface(*_quad_mesh(0.0), body=0, tag=5, part=ct.PROXY_PARTITION_IDX)
     r1, _, rp1, tr1 = _make_surface(*_quad_mesh(0.1), body=1, tag=0)
     r2, _, rp2, _ = _make_surface(*_quad_mesh(0.25), body=2, tag=0)
@@ -467,7 +467,24 @@ def test_staged_and_live_et_intersections():
             assert topo.find_intersections_mutated().shape[0] == 0
         assert len(topo._retired) == n_ret
         _write_live(topo.cols["pos"], 1, 0, pierce_pos1)
-        assert topo.find_intersections_mutated().shape[0] > 0
+        hits_ref = topo.find_intersections_mutated()
+        assert hits_ref.shape[0] > 1
+        # R2-1: OOM while growing _query_hits leaves _query_hits as None and recovers cleanly
+        old_qh, topo._query_hits = topo._query_hits, None
+        ct._retire_into([], old_qh)
+        topo._query_hits = ct.dbvh.RegionBVHHits(sizes={ct.dbvh.REGION_HITS: 1})
+        orig_hits_cls = ct.dbvh.RegionBVHHits
+
+        def _oom_hits(*a, **kw):
+            raise torch.OutOfMemoryError("injected OOM")
+
+        monkeypatch.setattr(ct.dbvh, "RegionBVHHits", _oom_hits)
+        with pytest.raises(torch.OutOfMemoryError):
+            topo.find_intersections_mutated()
+        assert topo._query_hits is None
+        monkeypatch.setattr(ct.dbvh, "RegionBVHHits", orig_hits_cls)
+        hits_rec = topo.find_intersections_mutated()
+        assert topo._query_hits is not None and hits_rec.shape[0] == hits_ref.shape[0]
     finally:
         topo.destroy()
 
@@ -573,6 +590,13 @@ def test_zero_alloc_commit_inference_mode_and_validation():
             ds = cow_t.derive_shell_region(
                 vt.new_rest_pos, vt.new_tris, thickness=0.001, rho=1000.0, bending=None, bending_E=0.0
             )
+            # R2-2: mismatched or non-DerivedShellRegion derived_shells raises ValueError with untouched state
+            with pytest.raises(ValueError):
+                topo.stage_commit({(1, 0): _id_vt(rp1, tr1)}, derived_shells={(1, 0): ds})
+            with pytest.raises(ValueError):
+                topo.stage_commit({(1, 0): vt}, derived_shells={(1, 0): "bad"})
+            assert topo._staged_meta is None and not bool(topo.env_is_mutated[0].item())
+            assert int(topo.n_verts[1, 0].item()) == 4
             topo.stage_commit({(1, 0): vt}, derived_shells={(1, 0): ds})
             assert topo.find_staged_intersections([0]) is None
             guard = _AllocGuard()
