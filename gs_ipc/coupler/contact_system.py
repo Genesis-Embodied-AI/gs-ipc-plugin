@@ -1458,7 +1458,7 @@ class ContactSystem:
                 self.contact_state.vertices_kappa.frame_min_gap[i_v, i_b] = self.contact_info.min_gap_unrecorded[None]
 
     @qd.func(requires_top_level=True)
-    def func_adapt_parameters(self, envs: NewtonEnvsState, dynamic: qd.template() = None):
+    def func_adapt_parameters(self, envs: NewtonEnvsState, dynamic: qd.RuntimeTyped):
         """Grow per-vertex adaptive kappa inside Newton iterations and mark `envs.is_energy_dirty` if grown."""
         has_cow = qd.static(self.contact_config.has_cow_topology)
         for i_v, i_b in qd.ndrange(*self.contact_state.vertices_kappa.scale.shape):
