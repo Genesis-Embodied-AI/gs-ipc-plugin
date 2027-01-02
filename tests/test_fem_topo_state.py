@@ -417,10 +417,18 @@ def test_zero_alloc_commit_validation_narrow_int_and_inference(tmp_path):
         assert not cow.is_staged and cow.env_is_mutated.cpu().tolist() == [False, False]
         v_id = topo.validate_entity_transform(_tr_split(ra, ta, []), tp.n_verts, tp.n_tris, tp.rest_pos, tp.tris)
         s1 = cow._region_shells[1]
-        ds_split = topo.derive_shell_region(
-            v1.new_rest_pos, v1.new_tris, thickness=s1.thickness, rho=s1.rho, bending=s1.bending, bending_E=s1.bending_E
+        ds_kw = dict(thickness=s1.thickness, rho=s1.rho, bending=s1.bending, bending_E=s1.bending_E)
+        ds_split = topo.derive_shell_region(v1.new_rest_pos, v1.new_tris, **ds_kw)
+        ds_ok = topo.derive_shell_region(v_id.new_rest_pos, v_id.new_tris, **ds_kw)
+        ds_scaled = topo.derive_shell_region(v_id.new_rest_pos * 0.5, v_id.new_tris, **ds_kw)
+        bad_derived = (
+            ds_split,
+            ds_scaled,
+            ds_ok._replace(vertices_mass=ds_ok.vertices_mass.to(torch.float32)),
+            ds_ok._replace(triangles_verts_idx=ds_ok.triangles_verts_idx.to(torch.int64)),
+            "not_a_derived_shell",
         )
-        for bad_ds in (ds_split, "not_a_derived_shell"):
+        for bad_ds in bad_derived:
             with pytest.raises(ValueError):
                 cow.stage_commit(
                     {(1, 1): v_id}, current_clean_pos=cp, current_clean_vel=cv, derived_shells={(1, 1): bad_ds}
